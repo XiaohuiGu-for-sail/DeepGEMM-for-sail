@@ -67,3 +67,21 @@ and its NN, TN and TT wrappers. Leave `alpha` and `epilogue` at `None`.
 With `c=None` or a full `c[M, N]`, these raw calls also accept K32 or K128
 groups with FP32 or packed UE8M0 scales. Use `recipe=(A rows, B rows, K elements)`
 or supply both `recipe_a` and `recipe_b` as `(rows, K elements)`.
+
+## Segmented FP8 GEMM
+
+`experimental.fp8_gemm_nt_segmented_k((a, sa), (b, sb), d)` and its alias
+`experimental.fp8_gemm_nt_segmented_k256` compute one NT product across
+`S > 0` segments. Use E4M3FN `a[M, S, 256]` with strides `(S * 384, 384, 1)`
+and E4M3FN `b[N, K]`. The 128-byte gaps in `a` are excluded from both
+`K = 256 * S` and the scale indices.
+
+Use BF16 `d[M, N]` disjoint from all inputs. Both `b` and `d` require unit
+inner stride and allow row padding. The call does no work if `M = 0` or `N = 0`.
+
+Use the same FP32 scale scheme for both operands.
+
+| Scheme | A scales | B scales | Contiguous scales required |
+| --- | --- | --- | --- |
+| Blockwise | `[M, K/128]` | `[ceil(N/128), K/128]` | B |
+| Channelwise | `[M, 1]` | `[N, 1]` | A and B |

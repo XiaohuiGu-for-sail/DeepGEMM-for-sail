@@ -135,23 +135,29 @@ public:
         fsync_path(path);
     }
 
+    enum class MmaReuse {
+        kDefault,
+        kOmit,
+    };
+
     // Runtime::compile_key must describe every input read by generate_impl. Cache only
     // the loaded kernel: tensor addresses, launch arguments and streams remain per-call.
     // Compiler instances, their flags and each runtime's include hash are process-stable.
     template <typename Runtime, typename Args>
-    std::shared_ptr<KernelRuntime> build_cached(const std::string& name, const Args& args) const {
+    std::shared_ptr<KernelRuntime> build_cached(const std::string& name, const Args& args,
+                                                MmaReuse reuse = MmaReuse::kDefault) const {
         if (get_env<int>("DG_JIT_DEBUG") or get_env<int>("DG_JIT_DISABLE_SHORTCUT_CACHE"))
-            return build(name, Runtime::generate(args));
+            return build(name, Runtime::generate(args), reuse);
 
-        using Key = std::tuple<const Compiler*, std::string, decltype(Runtime::compile_key(args))>;
+        using Key = std::tuple<const Compiler*, std::string, MmaReuse, decltype(Runtime::compile_key(args))>;
         // Each calling thread owns its lookup table; hits need no shared-map mutation.
         // The underlying runtime cache already retains every loaded kernel for its lifetime.
         static thread_local std::map<Key, std::shared_ptr<KernelRuntime>> cache;
-        const auto key = std::make_tuple(this, name, Runtime::compile_key(args));
+        const auto key = std::make_tuple(this, name, reuse, Runtime::compile_key(args));
         if (const auto it = cache.find(key); it != cache.end())
             return it->second;
 
-        const auto runtime = build(name, Runtime::generate(args));
+        const auto runtime = build(name, Runtime::generate(args), reuse);
         cache.emplace(key, runtime);
         return runtime;
     }
@@ -164,8 +170,10 @@ public:
         return name == "ppu0015_attention_mqa_logits_fp4_dsa";
     }
 
-    std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
+    std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code,
+                                         MmaReuse reuse = MmaReuse::kDefault) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
+        if (reuse == MmaReuse::kOmit) kernel_signature += "$$omit-mma-reuse";
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
         if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
@@ -183,7 +191,7 @@ public:
 
         // Compile into a temporary HGBIN
         const auto tmp_hgbin_path = tmp_dir_path / "kernel.hgbin";
-        compile(code, tmp_dir_path, tmp_hgbin_path, name);
+        compile(code, tmp_dir_path, tmp_hgbin_path, name, reuse);
 
         // Disassemble if needed
         if (get_env<int>("DG_JIT_DUMP_ASM") or get_env<int>("DG_JIT_DUMP_SASS")) {
@@ -224,7 +232,8 @@ public:
         }
     }
 
-    virtual void compile(const std::string &code, const std::filesystem::path& dir_path, const std::filesystem::path &hgbin_path, const std::string& name) const = 0;
+    virtual void compile(const std::string &code, const std::filesystem::path& dir_path,
+                 const std::filesystem::path &hgbin_path, const std::string& name, MmaReuse reuse) const = 0;
 };
 
 DG_DECLARE_STATIC_VAR_IN_CLASS(Compiler, library_root_path);
@@ -282,7 +291,8 @@ public:
         flags += " -x hg";
     }
 
-    void compile(const std::string &code, const std::filesystem::path& dir_path, const std::filesystem::path &hgbin_path, const std::string& name) const override {
+    void compile(const std::string &code, const std::filesystem::path& dir_path,
+                 const std::filesystem::path &hgbin_path, const std::string& name, MmaReuse reuse) const override {
         // Write the code into the cache directory
         const auto code_path = dir_path / "kernel.cu";
         put(code_path, code);
@@ -319,7 +329,7 @@ public:
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
                 // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                if (reuse == MmaReuse::kDefault && name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "ppu0015_attention_mqa_logits_fp4" || name == "ppu0015_attention_sparse_mqa_logits_fp4" ||
@@ -380,7 +390,7 @@ public:
     class RtcOptions {
         public:
         RtcOptions() = delete;
-        RtcOptions(acArch_t arch, const std::string& name = "") {
+        RtcOptions(acArch_t arch, const std::string& name = "", MmaReuse reuse = MmaReuse::kDefault) {
             opts = {
             "--device-as-default-execution-space",
             "-DHGGC_COMPILER_WRAPPER_MODE",
@@ -460,7 +470,7 @@ public:
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
                     // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                    if (reuse == MmaReuse::kDefault && name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name == "ppu0015_attention_mqa_logits_fp4") {
@@ -504,12 +514,13 @@ public:
         signature = fmt::format("RTC{}.{}", major, minor);
     }
 
-    void compile(const std::string &code, const std::filesystem::path& dir_path, const std::filesystem::path &hgbin_path, const std::string& name) const override {
+    void compile(const std::string &code, const std::filesystem::path& dir_path,
+                 const std::filesystem::path &hgbin_path, const std::string& name, MmaReuse reuse) const override {
         // Write the code into the cache directory
         const auto code_path = dir_path / "kernel.cu";
         put(code_path, code);
         acArch_t arch = get_ppu_arch();
-        RtcOptions opts(arch, name);
+        RtcOptions opts(arch, name, reuse);
         // Print HGRTC compile options
         if (get_env<int>("DG_JIT_DEBUG", 0)) {
             printf("HGRTC compile options (%zu):\n", opts.size());

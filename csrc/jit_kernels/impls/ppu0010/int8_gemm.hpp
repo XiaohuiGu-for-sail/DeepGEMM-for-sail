@@ -222,13 +222,13 @@ using SmemLayoutAtomB = typename DefaultOperandB::SmemLayoutAtom;
 using SmemCopyAtomB = typename DefaultOperandB::SmemCopyAtom;
 using GmemTiledCopyB = typename DefaultOperandB::GmemTiledCopy;
 
-using CollectiveMainloop = cutlass::gemm::collective::CollectiveMma<
+using {21} = cutlass::gemm::collective::CollectiveMma<
     ArchTag, DispatchPolicy, TileShape,
     ElementA, cutlass::detail::TagToStrideA_t<LayoutA>,
     ElementB, cutlass::detail::TagToStrideB_t<LayoutB>,
     TiledMma,
     GmemTiledCopyA, SmemLayoutAtomA, SmemCopyAtomA, cute::identity,
-    GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB, cute::identity>;
+    GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB, cute::identity>;{22}
 
 static constexpr bool IsAlignedN = {9};
 using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
@@ -237,6 +237,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAlignedN>;
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {20}, "Dense A8W8 epilogue ABI differs from host");
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
@@ -277,7 +278,8 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks, Path::extra_header, Path::epilogue);
+                       header, kernel, min_blocks, Path::extra_header, Path::epilogue,
+                       sizeof(EpilogueArgs), Path::mainloop, Path::adapter);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -688,25 +690,25 @@ using INT8BatchGemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<true>;
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 // 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
 using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
-static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+static bool gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
                                      std::optional<ConfigTuple> configs = std::nullopt,
                                      bool has_c = false,
+                                     std::optional<int64_t> lhs_row_stride = std::nullopt,
                                      const torch::Tensor* row_bias = nullptr) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
-    if (row_bias) fp8_channelwise::check_input(lhs);
-    if (m == 0) {
-        return;
-    }
+    const bool fused = row_bias || lhs_row_stride;
+    if (fused) fp8_channelwise::check_input(lhs, row_bias, lhs_row_stride);
+    if (m == 0) return true;
     int num_sms = get_num_sms();
 
-    if (is_ppu1v5_device() && !configs.has_value() && !has_c && !row_bias &&
+    if (is_ppu1v5_device() && !configs.has_value() && !has_c && !fused &&
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
         try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
-        return;
+        return true;
     }
 
     WorkConfigTuple selected_config;
@@ -731,9 +733,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
         }
         selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
+        if (lhs_row_stride) fp8_channelwise::refine_segmented_tile(rhs, m, n, k, num_sms, selected_config);
     }
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
+    if (lhs_row_stride && !fp8_channelwise::Segmented::supports_tile(k, block_k)) return false;
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
@@ -812,18 +816,21 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .kernel_params = params,
             .type_info = type_info,
         };
-        const auto& runtime = fp8_channelwise::build<PPU0015_DenseINT8GemmCutlass3Runtime>(args, row_bias);
+        const auto& runtime = fp8_channelwise::build<PPU0015_DenseINT8GemmCutlass3Runtime>(
+            args, row_bias, lhs_row_stride);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+        if (lhs_row_stride)
+            TORCH_CHECK(result == 0 && blocks_per_cu > 0, "Cannot size the selected segmented GEMM grid");
         args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
-        if (!row_bias && deep_gemm::profiling_enabled()) {
+        if (!fused && deep_gemm::profiling_enabled()) {
             dg_prof_params.set_params(kGemmType, false, profile_type, kNumGroups, m, n, k, 0, grouped_layout, current_stream());
         }
         {
-            auto profiling_guard = row_bias ? HgtxRangeGuard{} : deep_gemm::show_gemm_ut(dg_prof_params);
+            auto profiling_guard = fused ? HgtxRangeGuard{} : deep_gemm::show_gemm_ut(dg_prof_params);
             PPU0015_DenseINT8GemmCutlass3Runtime::launch(runtime, args);
         }
 
@@ -901,6 +908,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
 
     }
+    return true;
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
