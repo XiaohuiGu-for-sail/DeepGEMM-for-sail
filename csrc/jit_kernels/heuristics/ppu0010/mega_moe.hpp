@@ -246,6 +246,7 @@ struct MegaMoEL1GemmConfig {
 struct MegaMoEL1CopyConfig {
     int num_blocks, k_tiles_per_flag;
     int workers = 1;
+    bool can_retile = true;
 };
 
 static constexpr int kMaxLoadsPerWarp = 32;
@@ -289,9 +290,9 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
         teams = std::min(teams, ceil_div(gemm.slots, ceil_div(n, tile.block_n) + workers));
     // The pool reserves one flag per 16 rows. Even a partial block needs one per worker.
     const int flags_needed = workers * ceil_div(pool_rows, tile.block_m);
-    if (teams > 0 && workers * blocks < gemm.slots &&
-        flags_needed <= pool_rows / 16)
-        return {teams * workers, stripe, workers};
+    // The team cap already bounds producers below the CU count. Keep the standalone estimate for comparing tiles.
+    if (teams > 0 && gemm.slots > 0 && flags_needed <= pool_rows / 16)
+        return {teams * workers, stripe, workers, workers * blocks < gemm.slots};
     return {blocks, stripe};
 }
 
@@ -366,7 +367,7 @@ static MegaMoEL1Config get_l1_config(
     const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m, pool_rows);
     const auto& t = gemm.tile;
     const MegaMoEL1Config base{t, copy.num_blocks, copy.k_tiles_per_flag, copy.workers};
-    if (t.block_n != 256 || n % t.block_n)
+    if (t.block_n != 256 || n % t.block_n || !copy.can_retile)
         return base;
 
     // Fit two CTAs per CU if we still save a wave with one extra M block.
@@ -392,7 +393,7 @@ static MegaMoEL1Config get_l1_config(
 
         narrower.slots = 2 * num_sms;
         const auto plan = select_l1_copy_config(narrower, n, k, num_experts_per_rank, expected_m, pool_rows);
-        if (plan.workers != 4)
+        if (plan.workers != 4 || !plan.can_retile)
             return base;
         return {narrower.tile, plan.num_blocks, plan.k_tiles_per_flag, plan.workers};
     }
@@ -409,7 +410,7 @@ static MegaMoEL1Config get_l1_config(
         4, 32, 256, 16, 64, 64, n, false, false));
     wider.tile = {num_sms, 96, 256, 64, 48, 64, 3, tail_smem};
     const auto plan = select_l1_copy_config(wider, n, k, num_experts_per_rank, expected_m, pool_rows);
-    if (plan.workers != 4)
+    if (plan.workers != 4 || !plan.can_retile)
         return base;
 
     // Keep a single notification only if the full copy queue fits the load budget.
