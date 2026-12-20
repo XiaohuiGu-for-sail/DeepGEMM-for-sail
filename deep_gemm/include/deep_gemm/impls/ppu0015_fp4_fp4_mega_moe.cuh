@@ -24,6 +24,18 @@
 namespace deep_gemm {
 using namespace cute;
 
+// Each 192-column job owns three scale bytes. Adjacent jobs share a uint16 word.
+struct MegaMoEScales192 {
+    CUTLASS_DEVICE static int word_index(int tile) { return (tile * 3) >> 1; }
+
+    template <class Step, class Scales>
+    CUTLASS_DEVICE static void store(uint16_t* row, int stride, int parity, Step step, const Scales& scales) {
+        reinterpret_cast<uint8_t*>(row + step * stride)[parity] = scales[0];
+        if constexpr (Step::value == 0)
+            reinterpret_cast<uint8_t*>(row + parity * stride)[1 - parity] = scales[1];
+    }
+};
+
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int CopyBlocks = 0, int KTilesPerFlag = 0,
@@ -57,6 +69,8 @@ struct MegaMoEMxfp4Kernel {
     // The three-stage tile can use an extra prefetch stage on 32-row tails.
     static constexpr bool kDeepTail = kIsLinear1 && CopyWorkers > 1 && BM == 96 && Stages == 3;
     static constexpr int kCopyTeams = CopyBlocks / CopyWorkers;
+    static constexpr bool kFillTwoWaves = kDeepTail && BN == 256 && N % 192 == 0 && CopyWorkers == 4 &&
+                                          kCopyTeams < Groups && Groups <= 32;
     static constexpr int kTailRows = kDeepTail ? 16 * WarpOnM::value : WM;
 
     static constexpr int kScaleCols = BK / 32;
@@ -132,11 +146,14 @@ struct MegaMoEMxfp4Kernel {
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
 
-    // Keep the original warp grid when resizing 48-row warps.
-    template <int cols>
-    using Resized = MegaMoEMxfp4Kernel<N, K, BM, cols, BK, WM, cols / 4, Groups, Stages, Ranks,
+    // Keep four warps along N when changing the tile width.
+    template <int Cols, int Rows = BM, int WarpRows = WM, int Depth = Stages>
+    using Resized = MegaMoEMxfp4Kernel<N, K, Rows, Cols, BK, WarpRows, Cols / 4, Groups, Depth, Ranks,
         Stage, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset,
         WarpPipeline, Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, CopyWorkers>;
+
+    template <int Cols>
+    using Short = Resized<Cols, 64, 32, 4>;
 
     struct Kernel {
         using ProblemShape = Shape<int, int, int, int>;
@@ -148,8 +165,10 @@ struct MegaMoEMxfp4Kernel {
             WarpPipeline ? scatter_pipeline::kCtaThreads : CUTE_STATIC_V(size(Mma{}));
         static constexpr uint32_t MinBlocksPerMultiprocessor = kDeepTail ? 3 : 1;
 
+        using TwoWave = std::conditional_t<kFillTwoWaves, Short<BN>, MegaMoEMxfp4Kernel>;
         static constexpr int kDispatchRows = kDeepTail ? kTailRows : BM;
         union OverlaidStorage {
+            typename TwoWave::Mainloop::SharedStorage two_wave;
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
             // Fused dispatch uses the host's padded budget, including the deeper tail.
@@ -208,7 +227,7 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
+                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock, kFillTwoWaves ? 64 : 0>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
                 // Keep the SFA assignments. Only solo producers can borrow individual
@@ -289,7 +308,8 @@ struct MegaMoEMxfp4Kernel {
                     const uint32_t m = scheduler.curr_problem_m();
                     constexpr int rows = decltype(height)::value;
                     constexpr int cols = decltype(width)::value;
-                    using Tile = std::conditional_t<cols == BN, MegaMoEMxfp4Kernel, Resized<cols>>;
+                    using Tile = std::conditional_t<kFillTwoWaves && rows == 64, Short<cols>,
+                                 std::conditional_t<cols == BN, MegaMoEMxfp4Kernel, Resized<cols>>>;
                     using Loop = typename Tile::template MainloopFor<rows>;
                     if constexpr (cols != BN) {
                         static_assert(std::is_same_v<typename Tile::Mma, Mma>);
@@ -344,7 +364,13 @@ struct MegaMoEMxfp4Kernel {
                     }
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
-                        epilogue(shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        if constexpr (cols == 192) {
+                            static_assert(N % cols == 0);
+                            epilogue.template apply<false, MegaMoEScales192>(
+                                shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        } else {
+                            epilogue(shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        }
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(ComputeShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
@@ -353,6 +379,42 @@ struct MegaMoEMxfp4Kernel {
                             static_cast<uint32_t>(scheduler.curr_offset_m()), *scatter_buffer);
                     }
                 };
+
+                constexpr uint32_t n_tiles = Scheduler::kNumNBlocks;
+                constexpr uint32_t n_tiles_192 = N / 192;
+                // Fill the second wave by splitting a prefix of short experts into narrower jobs.
+                // The first CTAs finish copying or reshaping scales before they can start GEMM.
+                if constexpr (kFillTwoWaves) {
+                    constexpr uint32_t extra = n_tiles_192 - n_tiles;
+                    if (scheduler.num_blocks <= 2 * gridDim.x) {
+                        bool fits;
+                        if constexpr (DG_MEGAMOE_SPLIT_SYNC) {
+                            const uint32_t lane = threadIdx.x % 32;
+                            const bool large = lane < Groups && __ldbl(scheduler_params.grouped_layout + lane) > 64;
+                            fits = !__ballot_sync(0xffffffffu, large);
+                        } else {
+                            fits = scheduler_params.copy_grouped_layout[3];
+                        }
+                        if (fits) {
+                            // Keep all narrow jobs in the first wave without adding another wave.
+                            const uint32_t slots = scheduler.num_blocks <= gridDim.x ? gridDim.x : 2 * gridDim.x;
+                            const uint32_t split = min(min((slots - scheduler.num_blocks) / extra,
+                                                           gridDim.x / n_tiles_192), scheduler.num_aligned_m_blocks);
+                            const uint32_t prefix = split * n_tiles_192;
+                            const uint32_t gap = split * extra;
+                            for (uint32_t job = blockIdx.x; job < scheduler.num_blocks + gap; job += gridDim.x) {
+                                if (job >= gridDim.x) __syncthreads();
+                                if (job < prefix) {
+                                    if (scheduler.template select_fused_work<n_tiles_192>(job, m_block, n_block))
+                                        compute(Int<64>{}, Int<192>{});
+                                } else if (scheduler.select_fused_work(job - gap, m_block, n_block)) {
+                                    compute(Int<64>{}, Int<BN>{});
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
 
                 // Assign a single wave directly. The normal bounds check discards excess tickets.
                 const bool direct = kDeepTail && scheduler.num_blocks <= gridDim.x;

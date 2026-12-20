@@ -46,7 +46,7 @@ struct Stage1RouteLayout {
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
-template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false>
+template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false, uint32_t ShortRows = 0>
 __device__ __forceinline__ void prepare_stage1_metadata(
     const typename Scheduler::Arguments& sched, layout::MegaMoESignals* signals,
     const typename Stage1RouteLayout<Scheduler>::Buffers& buffers,
@@ -152,6 +152,12 @@ __device__ __forceinline__ void prepare_stage1_metadata(
             }
             block_prefix += __shfl_sync(0xffffffff, block_scan, 31);
             row_prefix += __shfl_sync(0xffffffff, row_scan, 31);
+        }
+        // Publish the short-tile decision with the layout, once per rank.
+        if constexpr (ShortRows > 0) {
+            static_assert(ReshapeSfa && PublishLayout && NumLocalExperts <= 32);
+            const uint32_t tall = __ballot_sync(0xffffffffu, max_rows > ShortRows);
+            if (!lane) copy_grouped_layout[3] = !tall;
         }
         const bool multiple_m_blocks = block_prefix > NumLocalExperts;
         if (ReshapeSfa && multiple_m_blocks) {

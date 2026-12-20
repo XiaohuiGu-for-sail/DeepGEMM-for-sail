@@ -418,6 +418,12 @@ static MegaMoEL1Config get_l1_config(
     const int rows = ceil_div(wider.tile.block_m, wider.tile.num_warps() * plan.workers);
     if (rounds * rows * ceil_div(k, 512) > kMaxLoadsPerWarp)
         return base;
+
+    if (n % 192 == 0 && teams < num_experts_per_rank && num_experts_per_rank <= 32) {
+        // Four 64x256 stages with two unpadded uint16 scales per K tile.
+        constexpr int compact = 4 * (64 + 256) * (64 + 2 * sizeof(uint16_t));
+        wider.tile.smem_size = std::max(wider.tile.smem_size, compact);
+    }
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
