@@ -179,7 +179,7 @@ __device__ __forceinline__ void copy_bulk_rows(
     }
 }
 
-template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe,
+template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe, uint32_t Workers,
           uint32_t BlockM, uint32_t NumRanks>
 __device__ __forceinline__ void copy_rank_rows(
     const CopyRankMetadataShared<BlockM, NumRanks>& metadata,
@@ -206,6 +206,21 @@ __device__ __forceinline__ void copy_rank_rows(
     auto copy_stripe = [&](auto cpr_tag, auto half_tag) {
         constexpr uint32_t kChunksPerRow = decltype(cpr_tag)::value;
         constexpr bool kHalfLastWave = decltype(half_tag)::value;
+
+        if constexpr (Workers > 1) {
+            // Divide the remote rows followed by the local rows into contiguous warp ranges.
+            const uint32_t begin = warp * rows_all / num_warps;
+            const uint32_t end = (warp + 1) * rows_all / num_warps;
+            uint32_t row = begin;
+            copy_bulk_rows<true, kChunksPerRow, kHalfLastWave>(
+                metadata.row_addr, block_dst, local_row_offset, rows_local,
+                min(end, rows_remote), pitch, col_base, lane, 1, row);
+            row = max(begin, rows_remote) - rows_remote;
+            copy_bulk_rows<false, kChunksPerRow, kHalfLastWave>(
+                metadata.row_addr, block_dst, local_row_offset, rows_local,
+                max(end, rows_remote) - rows_remote, pitch, col_base, lane, 1, row);
+            return;
+        }
 
         // Let small copies overlap; split larger copies by rows and stripe width.
         constexpr uint32_t kLocalLoadsPerWarp = 16;
@@ -270,11 +285,11 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, uint32_t Workers = 1, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
     char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish,
-    uint32_t extra_producers = 0)
+    uint32_t active_copy_blocks = 0)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
     constexpr uint32_t kRowVectors = ShapeK / 16;
@@ -288,7 +303,7 @@ __device__ void run_copy_block(
                   "each K stripe must contain a whole 32-int4 bulk wave");
 
     // Keep this runtime load; constexpr added scalar waits in the EP16 check.
-    uint32_t num_copy = sched.num_copy_blocks + extra_producers;
+    const uint32_t num_copy = active_copy_blocks ? active_copy_blocks : sched.num_copy_blocks;
     // Include the partial tail stripe when publishing readiness.
     constexpr uint32_t kNumStripes =
         math::ceil_div(kRowVectors, kStripeVectors);
@@ -306,7 +321,10 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    for (uint32_t mb = blockIdx.x; mb < total_m_blocks; mb += num_copy) {
+    // A team copies the same M block. Each worker publishes only its own rows.
+    static_assert(Workers == 1 || Workers * 16 <= BlockM);
+    const uint32_t worker = blockIdx.x % Workers;
+    for (uint32_t mb = blockIdx.x / Workers; mb < total_m_blocks; mb += num_copy / Workers) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
@@ -325,19 +343,19 @@ __device__ void run_copy_block(
                 kStripeVectors,
                 kRowVectors - stripe_col_start);
             copy_rank_rows<
-                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe>(
+                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe, Workers>(
                     shared_rank_metadata,
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,
                     kRowVectors, stripe_col_start,
-                    kStripeVectors, threadIdx.x,
-                    NumThreads);
+                    kStripeVectors, threadIdx.x + worker * NumThreads,
+                    NumThreads * Workers);
             // Finish stripe stores before publishing readiness.
             __ppu_threadfence_uncache();
             __syncthreads();
             if (threadIdx.x == 0) {
                 before_publish(gl.x, ks + 1 == kNumStripes);
-                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb),
+                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb * Workers + worker),
                        (generation << 3) | (ks + 1u));
             }
         }

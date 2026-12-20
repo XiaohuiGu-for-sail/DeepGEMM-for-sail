@@ -69,7 +69,7 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false, uint32_t CopyWorkers = 1>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -497,8 +497,7 @@ struct CollectiveMmaScaleFp4
       }
     };
 
-    // Before issuing the async load of K tile t, wait until the copy CTA has
-    // published stripe floor(t / KTilesPerFlag) into the local buffer.
+    // Every worker must publish its rows before the A warp can load the stripe.
     int ks_loaded_k = 0;
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
@@ -517,7 +516,9 @@ struct CollectiveMmaScaleFp4
         if (warp_idx == 0 && ks_flags != nullptr &&
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
-          deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          if (lane_idx < CopyWorkers)
+            deep_gemm::comm::wait_copy_stripe(ks_flags + lane_idx, ks_generation, stripe_ready);
+          __syncwarp();
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }

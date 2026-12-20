@@ -57,6 +57,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    int copy_workers = 1;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -239,10 +240,11 @@ struct MegaMoEL1GemmConfig {
 
 struct MegaMoEL1CopyConfig {
     int num_blocks, k_tiles_per_flag;
+    int workers = 1;
 };
 
 static MegaMoEL1CopyConfig select_l1_copy_config(
-    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m) {
+    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m, int pool_rows) {
     // Use the selected GEMM tile for both the copy budget and the stripe load estimate.
     const auto& tile = gemm.tile;
     constexpr int min_k_tiles = 16;  // Leave enough work in the first stripe to overlap the next copy.
@@ -268,9 +270,20 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
     const int tail_bytes = std::max(0, k - ktpf * tile.block_k);
     const int64_t tail_loads = ceil_div<int64_t>(gemm.m_blocks, blocks) * ceil_div(tile.block_m, warps)
         * ceil_div(tail_bytes, 512);
-    if (loads_per_warp > max_loads_per_warp || tail_loads > max_loads_per_warp)
-        return {blocks, aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)};
-    return {blocks, stripe_ktpf(k, tile.block_k, min_k_tiles)};
+    const int stripe = std::max(loads_per_warp, tail_loads) > max_loads_per_warp
+        ? aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)
+        : stripe_ktpf(k, tile.block_k, min_k_tiles);
+
+    // Keep independent producers if expanding each to a team would fill the grid.
+    // At two or more CTAs per CU, this cap leaves over half the slots for SFA and GEMM.
+    constexpr int workers = 4;
+    const int teams = std::min(groups, (tile.num_sms - 1) / workers);
+    // The pool reserves one flag per 16 rows. Even a partial block needs one per worker.
+    const int flags_needed = workers * ceil_div(pool_rows, tile.block_m);
+    if (teams > 0 && gemm.slots >= 2 * tile.num_sms && workers * blocks < gemm.slots &&
+        flags_needed <= pool_rows / 16)
+        return {teams * workers, stripe, workers};
+    return {blocks, stripe};
 }
 
 // Estimate how many CTAs can run at once. After JIT we can query the actual occupancy.
@@ -314,7 +327,8 @@ static MegaMoEL1GemmConfig tune_l1_pipeline(
 }
 
 static MegaMoEL1GemmConfig select_l1_gemm_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const int shape_m = expected_m * num_experts_per_rank;
     auto base = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -338,10 +352,10 @@ static MegaMoEL1GemmConfig select_l1_gemm_config(
 }
 
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
-    const auto gemm = select_l1_gemm_config(shape_m, n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
-    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m);
-    return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
+    int pool_rows, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const auto gemm = select_l1_gemm_config(n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
+    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m, pool_rows);
+    return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag, copy.workers};
 }
 
 static MegaMoEL2Config get_l2_config(
@@ -400,11 +414,11 @@ static const MegaMoEConfig& get_mega_moe_config(
     const auto tuning = tuning_config(
         {Precision::W4A4, num_ranks, num_ranks * num_experts_per_rank, num_topk,
          hidden, intermediate_hidden, num_tokens, gated_activation_name(activation)});
+    const int pool_rows = num_ranks * num_max_tokens_per_rank;
     MegaMoEConfig config{
-        get_l1_config(expected_m * num_experts_per_rank,
-            intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
+        get_l1_config(pool_rows, intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
-        get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
+        get_l2_config(pool_rows, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms, tuning.gemm2.tile)
     };

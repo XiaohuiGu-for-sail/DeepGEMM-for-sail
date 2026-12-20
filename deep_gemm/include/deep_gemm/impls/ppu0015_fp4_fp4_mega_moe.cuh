@@ -32,11 +32,12 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
+    static_assert(CopyWorkers > 0 && CopyWorkers <= 32 && CopyBlocks % CopyWorkers == 0);
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
                   BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
                   "unsupported scatter warp pipeline geometry");
@@ -87,7 +88,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline>;
+        WarpPipeline, CopyWorkers>;
 
     template <int Rows>
     using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
@@ -149,21 +150,24 @@ struct MegaMoEMxfp4Kernel {
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
-                // Keep the original SFA assignments. Borrow compute CTAs after SFA
-                // when the copy passes outnumber the ideal GEMM waves.
-                if (blockIdx.x < CopyBlocks + 2) {
+                // Keep the SFA assignments. Only solo producers can borrow individual
+                // compute CTAs after SFA. Cooperative copies need complete teams.
+                if (blockIdx.x < CopyBlocks + (CopyWorkers == 1 ? 2 : 0)) {
                     const uint32_t blocks = scheduler_params.copy_grouped_layout[0];
-                    uint32_t extra = 0;
-                    if (blocks > CopyBlocks &&
-                        uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
-                        // The second helper must remove another pass.
-                        extra = 1 + (gridDim.x > CopyBlocks + 1 &&
-                            (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
+                    uint32_t active = scheduler_params.num_copy_blocks;
+                    if constexpr (CopyWorkers == 1) {
+                        if (blocks > CopyBlocks &&
+                            uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
+                            // The second helper must remove another pass.
+                            active += 1 + (gridDim.x > CopyBlocks + 1 &&
+                                (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
+                        }
                     }
-                    if (blockIdx.x < CopyBlocks + extra) {
-                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
+                    if (blockIdx.x < active) {
+                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K,
+                                                        MaxThreadsPerBlock, TopK, CopyWorkers>(
                             scheduler_params, blocks, smem_buf, generation, capacity,
-                            [](uint32_t, bool) {}, extra);
+                            [](uint32_t, bool) {}, active);
                     }
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
@@ -235,7 +239,7 @@ struct MegaMoEMxfp4Kernel {
                         const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
                         tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
                         get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
-                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
+                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * CopyWorkers;
                         tile.generation = generation;
                         tile.copy_k_tiles_per_flag = KTilesPerFlag;
                         tile.sfa_ready_flags = signals->preprocess_ready + 1 +
