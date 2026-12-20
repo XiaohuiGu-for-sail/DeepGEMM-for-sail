@@ -301,8 +301,9 @@ __device__ __forceinline__ void publish_routes_by_peer(
     }
 }
 
-// A warp assigns one token's slots and pushes its scales once per destination.
-template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs>
+// Token warps normally assign slots and send scales once per destination.
+// For short broadcasts the count CTA owns all writes to its peer.
+template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs, bool BroadcastScales>
 __device__ __forceinline__ void publish_routes_by_token(
     const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t Ranks = Scheduler::kNumRanks, Groups = Scheduler::kNumGroups;
@@ -314,9 +315,9 @@ __device__ __forceinline__ void publish_routes_by_token(
     const uint32_t n = sched.num_source_tokens, worker = blockIdx.x - MetadataCTAs;
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t token_budget = stage1_token_cta_budget(route_ctas, Ranks);
-    const uint32_t workers = min(token_budget, max(1u, math::ceil_div(n, Warps)));
+    const uint32_t workers = BroadcastScales ? 0u : min(token_budget, max(1u, math::ceil_div(n, Warps)));
     // Avoid adding a second wave of counts work behind the token writers.
-    const uint32_t count_workers = route_ctas - token_budget;
+    const uint32_t count_workers = BroadcastScales ? Ranks : route_ctas - token_budget;
     const uint32_t participants = workers + count_workers;
     if (worker >= participants) return;
     const typename RouteLayout::Buffers buffers(Ranks, Ranks * Groups, capacity, TopK, Hidden,
@@ -333,17 +334,32 @@ __device__ __forceinline__ void publish_routes_by_token(
     auto* last = reinterpret_cast<uint32_t*>(smem);
     const uint32_t lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     if (worker >= workers) {
-        // Spare CTAs count routes while the token warps write their rows.
         const uint32_t peer = (source + worker - workers) % Ranks;
         auto* histogram = reinterpret_cast<uint32_t*>(smem);
         clear_route_counts<Threads>(histogram, 0, Groups);
         for (uint32_t route = threadIdx.x; route < n * TopK; route += Threads) {
             const uint32_t expert = uint32_t(__ldg(ids + route)) - peer * Groups;
-            if (expert < Groups) atomicAdd(histogram + expert, 1u);
+            if (expert < Groups) {
+                const uint32_t slot = atomicAdd(histogram + expert, 1u);
+                if (BroadcastScales && slot < capacity) {
+                    const uint64_t row = (uint64_t(expert) * Ranks + source) * capacity + slot;
+                    __stbl(sched.sym_buffer.map(tokens, peer) + row, route);
+                }
+            }
         }
         __syncthreads();
         auto* dst = sched.sym_buffer.map(counts, peer) + source * Groups;
         write_route_counts<Threads>(dst, histogram, 0, Groups, {capacity, generation});
+        if constexpr (BroadcastScales) {
+            auto* out = sched.sym_buffer.map(received, peer);
+            for (uint32_t v = threadIdx.x; v < n * Vectors; v += Threads)
+                __stbl(out + v, __ldbl(scales + v));
+            // No other CTA contributes to this peer, including for an empty source.
+            comm::fence_route_writes();
+            if (!threadIdx.x) __stbl(sched.sym_buffer.map(arrivals, peer) + source, generation);
+            __syncthreads();
+            return;
+        }
     } else {
         for (uint32_t t = worker * Warps + warp; t < n; t += workers * Warps) {
             const uint32_t route = t * TopK + lane;
@@ -411,7 +427,8 @@ __device__ __forceinline__ void publish_stage1_routes(
     if constexpr (Routes == Stage1RoutePolicy::PerPeer)
         publish_routes_by_peer<Scheduler, Threads, SharedBytes, MetadataCTAs>(sched, smem, generation, capacity);
     else
-        publish_routes_by_token<Scheduler, Threads, MetadataCTAs>(sched, smem, generation, capacity);
+        publish_routes_by_token<Scheduler, Threads, MetadataCTAs, Routes == Stage1RoutePolicy::BroadcastScales>(
+            sched, smem, generation, capacity);
 }
 
 template <bool Int8, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,

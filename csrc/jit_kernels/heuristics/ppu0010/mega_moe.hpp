@@ -73,6 +73,11 @@ static Stage1RoutePolicy select_stage1_routes(
     DG_HOST_ASSERT(config.warp_m > 0 && config.warp_n > 0 && config.smem_size > 0);
     DG_HOST_ASSERT(config.block_m >= config.warp_m && config.block_n >= config.warp_n);
     const uint32_t threads = (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32;
+    // One CTA per peer, even at minimum occupancy.
+    if (metadata_in_this_grid && sms > uint32_t(ranks) && ranks <= 2 * topk &&
+        uint64_t(tokens) * topk <= 2 * threads &&
+        uint64_t(tokens) * scale_vectors <= 4 * threads)
+        return Stage1RoutePolicy::BroadcastScales;
     // Register usage is known only after JIT; the launch uses the measured occupancy.
     const uint32_t max_grid = sms * std::min<uint32_t>(
         prop->maxThreadsPerMultiProcessor / threads, prop->sharedMemPerMultiprocessor / config.smem_size);

@@ -11,7 +11,7 @@ static constexpr uint32_t kPreprocessMetadataReadyBit = 1u << 31;
 // Wrap to generation 2 after clearing flags, preserving parity alternation.
 static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
 
-enum class Stage1RoutePolicy { PerToken, PerPeer };
+enum class Stage1RoutePolicy { PerToken, PerPeer, BroadcastScales };
 
 // Leave one CTA per peer for counts when token writers still fit.
 __host__ __device__ constexpr uint32_t stage1_token_cta_budget(uint32_t route_ctas, uint32_t ranks) {
