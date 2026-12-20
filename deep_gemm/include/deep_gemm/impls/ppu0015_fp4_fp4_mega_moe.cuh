@@ -44,7 +44,8 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1, int WeightGroupM = 1>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1, int WeightGroupM = 1,
+          bool AllowMerge = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -69,8 +70,8 @@ struct MegaMoEMxfp4Kernel {
     // The three-stage tile can use an extra prefetch stage on 32-row tails.
     static constexpr bool kDeepTail = kIsLinear1 && CopyWorkers > 1 && BM == 96 && Stages == 3;
     static constexpr int kCopyTeams = CopyBlocks / CopyWorkers;
-    static constexpr bool kFillTwoWaves = kDeepTail && BN == 256 && N % 192 == 0 && CopyWorkers == 4 &&
-                                          kCopyTeams < Groups && Groups <= 32;
+    static constexpr bool kCanUse192 = BN == 256 && N % 192 == 0 && CopyWorkers == 4 && Groups <= 32;
+    static constexpr bool kFillTwoWaves = kDeepTail && kCanUse192 && kCopyTeams < Groups;
     static constexpr int kTailRows = kDeepTail ? 16 * WarpOnM::value : WM;
 
     static constexpr int kScaleCols = BK / 32;
@@ -121,7 +122,8 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, CopyWorkers>;
+        // Each merged tile consumes two adjacent sets of copy-ready flags per stripe.
+        WarpPipeline, (Rows > BM ? 2 : 1) * CopyWorkers>;
     using Mainloop = MainloopFor<BM>;
     static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
         (BM == 128 || BM == 144) && BN == 256 && BK == 64;
@@ -129,6 +131,7 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kSplitLast = kWideTail && WeightGroupM == 1;
     static constexpr bool kCanSplit = kSplitLast || (kDeepTail && BN == 256 && WeightGroupM > 1);
     static constexpr int kSplitRows = kSplitLast ? 2 * kTailRows : kTailRows;
+    static constexpr bool kMergeSuffix = kWideTail && kCanUse192 && AllowMerge && !DG_MEGAMOE_SPLIT_SYNC;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -227,7 +230,8 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock, kFillTwoWaves ? 64 : 0>(
+                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock,
+                    kFillTwoWaves ? 64 : 0, kMergeSuffix ? 192 : 0>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
                 // Keep the SFA assignments. Only solo producers can borrow individual
@@ -416,10 +420,15 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
 
+                // Merge a suffix of two-block experts only if sharing their weights saves a wave.
+                constexpr uint32_t pair = 2 * n_tiles;
                 // Assign a single wave directly. The normal bounds check discards excess tickets.
                 const bool direct = kDeepTail && scheduler.num_blocks <= gridDim.x;
                 // Give returning copy CTAs the last tickets in the wave.
                 uint32_t ticket = blockIdx.x + (blockIdx.x < CopyBlocks ? gridDim.x : 0) - CopyBlocks;
+                uint32_t merge_begin = UINT32_MAX;
+                if constexpr (kMergeSuffix)
+                    merge_begin = scheduler_params.copy_grouped_layout[3] * n_tiles;
                 uint32_t split_begin = UINT32_MAX;
                 if constexpr (kCanSplit)
                     split_begin = split_wave_begin(scheduler);
@@ -433,8 +442,20 @@ struct MegaMoEMxfp4Kernel {
                             ticket += gridDim.x;
                         const bool narrow = kCanSplit && index >= split_begin;
                         uint32_t work = narrow ? split_begin + (index - split_begin) / 2 : index;
+                        // Decode a merged job through its first physical block to preserve the row origin.
+                        if constexpr (kMergeSuffix) {
+                            if (index >= merge_begin)
+                                work = merge_begin + (index - merge_begin) / n_tiles_192 * pair;
+                        }
                         if (!scheduler.select_fused_work(work, m_block, n_block))
                             break;
+                        if constexpr (kMergeSuffix) {
+                            if (index >= merge_begin) {
+                                n_block = (index - merge_begin) % n_tiles_192;
+                                compute(Int<192>{}, Int<192>{});
+                                continue;
+                            }
+                        }
                         if constexpr (kCanSplit) {
                             if (narrow) {
                                 n_block = 2 * n_block + ((index - split_begin) & 1u);
@@ -500,7 +521,7 @@ struct MegaMoEMxfp4Kernel {
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
     static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
                   (kIsLinear1 && (BM == 96 || BM == 144) && WM == 48 &&
-                   (BN == 128 || BN == 256) && WN == BN / 4 &&
+                   (BN == 128 || BN == 256 || (BM == 144 && BN == 192)) && WN == BN / 4 &&
                    N % BN == 0 && BK == 64),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||

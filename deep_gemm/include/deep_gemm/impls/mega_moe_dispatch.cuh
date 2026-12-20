@@ -46,7 +46,8 @@ struct Stage1RouteLayout {
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
-template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false, uint32_t ShortRows = 0>
+template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false,
+          uint32_t ShortRows = 0, uint32_t MergeTile = 0>
 __device__ __forceinline__ void prepare_stage1_metadata(
     const typename Scheduler::Arguments& sched, layout::MegaMoESignals* signals,
     const typename Stage1RouteLayout<Scheduler>::Buffers& buffers,
@@ -153,8 +154,20 @@ __device__ __forceinline__ void prepare_stage1_metadata(
             block_prefix += __shfl_sync(0xffffffff, block_scan, 31);
             row_prefix += __shfl_sync(0xffffffff, row_scan, 31);
         }
-        // Publish the short-tile decision with the layout, once per rank.
-        if constexpr (ShortRows > 0) {
+        // Header word 3 holds either the unmerged M-block count or the all-short flag.
+        if constexpr (MergeTile > 0) {
+            static_assert(!ShortRows && NumLocalExperts <= 32 && PublishLayout && ReshapeSfa);
+            // Empty experts have no tickets. Count the trailing nonempty experts
+            // that fit one merged tile, then publish the unmerged block count.
+            const bool stop = max_rows && (max_rows <= BlockM || max_rows > MergeTile);
+            const uint32_t suffix_lanes = __clz(__ballot_sync(0xffffffffu, stop));
+            const uint32_t count = __popc(__ballot_sync(0xffffffffu, max_rows && 31 - lane < suffix_lanes));
+            constexpr uint32_t tiles = Scheduler::SHAPE_N / Scheduler::BLOCK_N;
+            constexpr uint32_t saved = 2 * tiles - Scheduler::SHAPE_N / MergeTile;
+            const uint32_t jobs = block_prefix * tiles;
+            const bool use = jobs > gridDim.x && count * saved > (jobs - 1) % gridDim.x;
+            if (!lane) copy_grouped_layout[3] = use ? block_prefix - count * 2 : block_prefix;
+        } else if constexpr (ShortRows > 0) {
             static_assert(ReshapeSfa && PublishLayout && NumLocalExperts <= 32);
             const uint32_t tall = __ballot_sync(0xffffffffu, max_rows > ShortRows);
             if (!lane) copy_grouped_layout[3] = !tall;

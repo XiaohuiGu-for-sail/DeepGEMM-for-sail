@@ -78,6 +78,7 @@ public:
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
         int weight_group_m = 1;
+        bool allow_merge = false;
         if constexpr (kIsLinear1) {
             // Estimate the largest expert from the local token count. Check actual rows on device.
             constexpr int span = 4;
@@ -86,8 +87,12 @@ public:
             // Tail-aligned groups leave at least the first M block in copy order.
             const bool leave_first = info.block_n < 2 * info.block_m;
             const int preceding = leave_first ? span : span - 1;
-            if (info.copy_workers > 1 && teams >= span && tokens > preceding * info.block_m)
+            if (info.copy_workers > 1 && teams >= span && tokens > preceding * info.block_m) {
                 weight_group_m = span;
+                // Use complete groups in two copy rounds as the threshold for compiling the merged tail.
+                const int two_rounds = 2 * teams / span * span;
+                allow_merge = leave_first && tokens > two_rounds * info.block_m;
+            }
         }
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
@@ -100,7 +105,7 @@ public:
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -117,7 +122,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.copy_workers, weight_group_m,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.copy_workers, weight_group_m, allow_merge,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
