@@ -422,8 +422,11 @@ struct MegaMoEMxfp4Kernel {
 
                 // Merge a suffix of two-block experts only if sharing their weights saves a wave.
                 constexpr uint32_t pair = 2 * n_tiles;
-                // Assign a single wave directly. The normal bounds check discards excess tickets.
-                const bool direct = kDeepTail && scheduler.num_blocks <= gridDim.x;
+                // Direct assignment leaves each returning copy CTA at most one late job.
+                const bool one_wave = kDeepTail && scheduler.num_blocks <= gridDim.x;
+                const bool two_waves = kSplitLast && scheduler.num_blocks > gridDim.x + n_tiles &&
+                                       scheduler.num_blocks + CopyBlocks <= 2 * gridDim.x;
+                const bool direct = one_wave || two_waves;
                 // Give returning copy CTAs the last tickets in the wave.
                 uint32_t ticket = blockIdx.x + (blockIdx.x < CopyBlocks ? gridDim.x : 0) - CopyBlocks;
                 uint32_t merge_begin = UINT32_MAX;
@@ -436,12 +439,24 @@ struct MegaMoEMxfp4Kernel {
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
+                        if (two_waves)
+                            __syncthreads();
                         const uint32_t index = direct ? ticket :
                             scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
                         if (direct)
                             ticket += gridDim.x;
                         const bool narrow = kCanSplit && index >= split_begin;
-                        uint32_t work = narrow ? split_begin + (index - split_begin) / 2 : index;
+                        uint32_t work = index;
+                        if (narrow) {
+                            work = split_begin + (index - split_begin) / 2;
+                        } else if (two_waves) {
+                            // Rotate the half-grid before the last M block so both final blocks
+                            // use matching N columns on CTAs half a grid apart.
+                            const uint32_t half = gridDim.x / 2;
+                            const uint32_t last = scheduler.num_blocks - n_tiles;
+                            if (last >= gridDim.x + half && index >= last - half && index < last)
+                                work = index < last - half + n_tiles ? index + half - n_tiles : index - n_tiles;
+                        }
                         // Decode a merged job through its first physical block to preserve the row origin.
                         if constexpr (kMergeSuffix) {
                             if (index >= merge_begin)
@@ -487,6 +502,13 @@ struct MegaMoEMxfp4Kernel {
                                 if (!expand || m_block < width)
                                     group_tiles(scheduler, m_block, n_block, first, width);
                             }
+                        }
+                    }
+                    if constexpr (kSplitLast && kCopyTeams >= 2) {
+                        // Interleave the first two full M blocks to reuse the same weights.
+                        if (two_waves && scheduler.curr_global_block_m_idx < 2 &&
+                            m >= 2 * BM && scheduler.curr_cumsum == 0) {
+                            group_tiles(scheduler, m_block, n_block, 0, 2);
                         }
                     }
                     // A short final block can keep every warp busy with a smaller A tile.
