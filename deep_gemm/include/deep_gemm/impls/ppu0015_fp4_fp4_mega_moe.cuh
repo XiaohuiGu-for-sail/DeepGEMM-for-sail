@@ -354,6 +354,10 @@ struct MegaMoEMxfp4Kernel {
                     }
                 };
 
+                // Assign a single wave directly. The normal bounds check discards excess tickets.
+                const bool direct = kDeepTail && scheduler.num_blocks <= gridDim.x;
+                // Give returning copy CTAs the last tickets in the wave.
+                uint32_t ticket = blockIdx.x + (blockIdx.x < CopyBlocks ? gridDim.x : 0) - CopyBlocks;
                 uint32_t split_begin = UINT32_MAX;
                 if constexpr (kCanSplit)
                     split_begin = split_wave_begin(scheduler);
@@ -361,9 +365,12 @@ struct MegaMoEMxfp4Kernel {
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
-                        const uint32_t index = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                        const uint32_t index = direct ? ticket :
+                            scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                        if (direct)
+                            ticket += gridDim.x;
                         const bool narrow = kCanSplit && index >= split_begin;
-                        const uint32_t work = narrow ? split_begin + (index - split_begin) / 2 : index;
+                        uint32_t work = narrow ? split_begin + (index - split_begin) / 2 : index;
                         if (!scheduler.select_fused_work(work, m_block, n_block))
                             break;
                         if constexpr (kCanSplit) {
