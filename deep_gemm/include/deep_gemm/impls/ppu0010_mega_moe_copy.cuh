@@ -157,7 +157,7 @@ __device__ __forceinline__ void copy_bulk_window(
 }
 
 template <bool UseRemote, uint32_t ChunksPerRow, bool HalfLastWave = false,
-          uint32_t RowDepth = pbulk_row_depth(ChunksPerRow)>
+          uint32_t RowDepth = pbulk_row_depth(ChunksPerRow), bool SingleWindow = false>
 __device__ __forceinline__ void copy_bulk_rows(
     const uint64_t* row_addr, int4* block_dst,
     uint32_t local_row_offset, uint32_t local_row_count, uint32_t rows_total, uint32_t pitch,
@@ -169,10 +169,12 @@ __device__ __forceinline__ void copy_bulk_rows(
             UseRemote, ChunksPerRow, RowDepth, HalfLastWave>(
                 row_addr, block_dst, local_row_offset,
                 local_row_count, row, row_stride, pitch, col_base, lane);
+        if constexpr (SingleWindow) return;
     }
     if constexpr (RowDepth > 1) {
+        constexpr uint32_t kNextDepth = SingleWindow ? RowDepth - 1 : RowDepth / 2;
         copy_bulk_rows<
-            UseRemote, ChunksPerRow, HalfLastWave, RowDepth / 2>(
+            UseRemote, ChunksPerRow, HalfLastWave, kNextDepth, SingleWindow>(
                 row_addr, block_dst, local_row_offset,
                 local_row_count, rows_total, pitch, col_base, lane,
                 row_stride, row);
@@ -180,7 +182,7 @@ __device__ __forceinline__ void copy_bulk_rows(
 }
 
 template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe, uint32_t Workers,
-          uint32_t BlockM, uint32_t NumRanks>
+          uint32_t NumThreads, uint32_t BlockM, uint32_t NumRanks>
 __device__ __forceinline__ void copy_rank_rows(
     const CopyRankMetadataShared<BlockM, NumRanks>& metadata,
     int4* block_dst, uint32_t local_source_rank,
@@ -208,15 +210,21 @@ __device__ __forceinline__ void copy_rank_rows(
         constexpr bool kHalfLastWave = decltype(half_tag)::value;
 
         if constexpr (Workers > 1) {
+            // Pairs can switch to solo copies. Larger teams always divide the block,
+            // so a short warp range can issue all its rows before the first store.
+            constexpr uint32_t kWarpRows = math::ceil_div(BlockM, Workers * (NumThreads / kBulkLanes));
+            constexpr bool kSingleWindow = Workers > 2 && kWarpRows <= pbulk_row_depth(FullStripeChunks);
+            constexpr uint32_t kDepth = kSingleWindow ? kWarpRows : pbulk_row_depth(kChunksPerRow);
+
             // Divide the remote rows followed by the local rows into contiguous warp ranges.
             const uint32_t begin = warp * rows_all / num_warps;
             const uint32_t end = (warp + 1) * rows_all / num_warps;
             uint32_t row = begin;
-            copy_bulk_rows<true, kChunksPerRow, kHalfLastWave>(
+            copy_bulk_rows<true, kChunksPerRow, kHalfLastWave, kDepth, kSingleWindow>(
                 metadata.row_addr, block_dst, local_row_offset, rows_local,
                 min(end, rows_remote), pitch, col_base, lane, 1, row);
             row = max(begin, rows_remote) - rows_remote;
-            copy_bulk_rows<false, kChunksPerRow, kHalfLastWave>(
+            copy_bulk_rows<false, kChunksPerRow, kHalfLastWave, kDepth, kSingleWindow>(
                 metadata.row_addr, block_dst, local_row_offset, rows_local,
                 max(end, rows_remote) - rows_remote, pitch, col_base, lane, 1, row);
             return;
@@ -346,7 +354,7 @@ __device__ void run_copy_block(
                 kStripeVectors,
                 kRowVectors - stripe_col_start);
             copy_rank_rows<
-                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe, Workers>(
+                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe, Workers, NumThreads>(
                     shared_rank_metadata,
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,
