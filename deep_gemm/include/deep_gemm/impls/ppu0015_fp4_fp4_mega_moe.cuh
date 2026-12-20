@@ -32,7 +32,7 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1, int WeightGroupM = 1>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -152,6 +152,15 @@ struct MegaMoEMxfp4Kernel {
         using SharedStorage = std::conditional_t<WarpPipeline, PipelineStorage, OverlaidStorage>;
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
             kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
+
+        // Visit all M blocks sharing the same weight panel before advancing N.
+        CUTLASS_DEVICE static void group_tiles(Scheduler& scheduler, uint32_t& m_block, uint32_t& n_block,
+                                                uint32_t first, uint32_t width) {
+            const uint32_t local = (m_block - first) * Scheduler::kNumNBlocks + n_block;
+            m_block = first + local % width;
+            n_block = local / width;
+            scheduler.curr_global_block_m_idx = scheduler.curr_cumsum + m_block;
+        }
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
@@ -315,6 +324,28 @@ struct MegaMoEMxfp4Kernel {
                         break;
                     }
                     const uint32_t m = scheduler.curr_problem_m();
+                    // Reuse one weight panel across complete groups of M blocks.
+                    // For larger A tiles, keep the first block in copy order and
+                    // avoid mixing long and short tickets at the end of the queue.
+                    if constexpr (kIsLinear1 && WeightGroupM > 1) {
+                        constexpr uint32_t span = WeightGroupM;
+                        if constexpr (BN < 2 * BM) {
+                            const uint32_t last = m_block + ((m - 1) / BM - m_block) % span;
+                            if (last >= span && scheduler.curr_cumsum + last + 1 < scheduler.num_aligned_m_blocks)
+                                group_tiles(scheduler, m_block, n_block, last + 1 - span, span);
+                        } else {
+                            // Extend the first group only when two full groups share a pipeline depth.
+                            constexpr bool expand = !kDeepTail && kCopyTeams >= 2 * span;
+                            const uint32_t first = expand ? 0 : m_block / span * span;
+                            const uint32_t last = first + span - 1;
+                            if (last * BM < m && scheduler.curr_cumsum + last < kCopyTeams) {
+                                const uint32_t width = expand
+                                    ? min((m - 1) / BM + 1, kCopyTeams - scheduler.curr_cumsum) : span;
+                                if (!expand || m_block < width)
+                                    group_tiles(scheduler, m_block, n_block, first, width);
+                            }
+                        }
+                    }
                     // A short final block can keep every warp busy with a smaller A tile.
                     // Preserve the original block index for copy flags and the next ticket.
                     if constexpr ((kDeepTail || kFourStageTail) &&
