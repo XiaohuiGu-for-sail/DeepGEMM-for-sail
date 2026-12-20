@@ -111,6 +111,10 @@ struct MegaMoEMxfp4Kernel {
     using Mainloop = MainloopFor<BM>;
     static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
         (BM == 128 || BM == 144) && BN == 256 && BK == 64;
+    static constexpr bool kWideTail = BM == 144 && kFourStageTail;
+    static constexpr bool kSplitLast = kWideTail && WeightGroupM == 1;
+    static constexpr bool kCanSplit = kSplitLast || (kDeepTail && BN == 256 && WeightGroupM > 1);
+    static constexpr int kSplitRows = kSplitLast ? 2 * kTailRows : kTailRows;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -127,6 +131,12 @@ struct MegaMoEMxfp4Kernel {
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
+
+    // Keep the original warp grid when resizing 48-row warps.
+    template <int cols>
+    using Resized = MegaMoEMxfp4Kernel<N, K, BM, cols, BK, WM, cols / 4, Groups, Stages, Ranks,
+        Stage, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset,
+        WarpPipeline, Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, CopyWorkers>;
 
     struct Kernel {
         using ProblemShape = Shape<int, int, int, int>;
@@ -160,6 +170,29 @@ struct MegaMoEMxfp4Kernel {
             m_block = first + local % width;
             n_block = local / width;
             scheduler.curr_global_block_m_idx = scheduler.curr_cumsum + m_block;
+        }
+
+        // Both halves must fit in the last wave. A shorter tile preserves the row
+        // origin only for experts that fit in one M block.
+        CUTLASS_DEVICE static uint32_t split_wave_begin(const Scheduler& scheduler) {
+            const uint32_t tail = scheduler.num_blocks % gridDim.x;
+            if (scheduler.num_blocks <= gridDim.x || !tail || 2 * tail > gridDim.x)
+                return UINT32_MAX;
+            constexpr uint32_t cols = Scheduler::kNumNBlocks;
+            const uint32_t end = scheduler.num_aligned_m_blocks;
+            const auto* entries = reinterpret_cast<const int4*>(scheduler.params.copy_grouped_layout + 4);
+            if constexpr (kSplitLast) {
+                if (tail > cols) return UINT32_MAX;
+                const uint32_t rows = entries[end - 1].y;
+                if (rows <= kTailRows || rows > kSplitRows) return UINT32_MAX;
+            } else {
+                const uint32_t blocks = math::ceil_div(tail, cols);
+                if (end <= Groups || tail <= cols || blocks > 32) return UINT32_MAX;
+                const uint32_t lane = threadIdx.x % 32;
+                const bool tall = lane < blocks && __ldbl(entries + end - 1 - lane).y > kTailRows;
+                if (__ballot_sync(0xffffffffu, tall)) return UINT32_MAX;
+            }
+            return scheduler.num_blocks - tail;
         }
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
@@ -252,10 +285,16 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
             } else {
-                auto compute = [&](auto height) {
+                auto compute = [&](auto height, auto width) {
                     const uint32_t m = scheduler.curr_problem_m();
                     constexpr int rows = decltype(height)::value;
-                    using Loop = MainloopFor<rows>;
+                    constexpr int cols = decltype(width)::value;
+                    using Tile = std::conditional_t<cols == BN, MegaMoEMxfp4Kernel, Resized<cols>>;
+                    using Loop = typename Tile::template MainloopFor<rows>;
+                    if constexpr (cols != BN) {
+                        static_assert(std::is_same_v<typename Tile::Mma, Mma>);
+                        static_assert(ActivationEpilogue::get_shared_storage_size(rows, cols) <= SharedStorageSize);
+                    }
                     const auto shape = ProblemShape{m, n, k, 1};
                     using ComputeShape = typename Loop::TileShape;
                     static_assert(sizeof(typename Loop::SharedStorage) <= SharedStorageSize);
@@ -315,11 +354,25 @@ struct MegaMoEMxfp4Kernel {
                     }
                 };
 
+                uint32_t split_begin = UINT32_MAX;
+                if constexpr (kCanSplit)
+                    split_begin = split_wave_begin(scheduler);
+
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
-                        if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
+                        const uint32_t index = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                        const bool narrow = kCanSplit && index >= split_begin;
+                        const uint32_t work = narrow ? split_begin + (index - split_begin) / 2 : index;
+                        if (!scheduler.select_fused_work(work, m_block, n_block))
                             break;
+                        if constexpr (kCanSplit) {
+                            if (narrow) {
+                                n_block = 2 * n_block + ((index - split_begin) & 1u);
+                                compute(Int<kSplitRows>{}, Int<BN / 2>{});
+                                continue;
+                            }
+                        }
                     } else if (!scheduler.fetch_next_work(m_block, n_block)) {
                         break;
                     }
@@ -352,11 +405,11 @@ struct MegaMoEMxfp4Kernel {
                                   BM > kTailRows && kTailRows % (16 * WarpOnM::value) == 0) {
                         // On the three-stage path, deepen only when split experts add M blocks.
                         if (m - m_block * BM <= kTailRows && (!kDeepTail || scheduler.num_aligned_m_blocks > Groups)) {
-                            compute(Int<kTailRows>{});
+                            compute(Int<kTailRows>{}, Int<BN>{});
                             continue;
                         }
                     }
-                    compute(Int<BM>{});
+                    compute(Int<BM>{}, Int<BN>{});
                 }
 
                 // Only producers drain, including initially-free slots on CTAs without work.
@@ -377,8 +430,9 @@ struct MegaMoEMxfp4Kernel {
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
     static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
-                  (kIsLinear1 && (BM == 96 || BM == 144) && WM == 48 && BN == 256 &&
-                   WN == 64 && N % BN == 0 && BK == 64),
+                  (kIsLinear1 && (BM == 96 || BM == 144) && WM == 48 &&
+                   (BN == 128 || BN == 256) && WN == BN / 4 &&
+                   N % BN == 0 && BK == 64),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&
