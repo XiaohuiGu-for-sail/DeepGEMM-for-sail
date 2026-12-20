@@ -5,7 +5,7 @@
 
 namespace deep_gemm {
 
-// Stage 1 publishes this bit with the generation once the expert metadata is ready.
+// Fused FP4 publishes the layout generation first. This bit also certifies token slots and scales.
 static constexpr uint32_t kPreprocessMetadataReadyBit = 1u << 31;
 // Copy flags encode (generation << 3) | K-stripe watermark.
 // Wrap to generation 2 after clearing flags, preserving parity alternation.

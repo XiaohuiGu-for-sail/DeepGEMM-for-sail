@@ -46,7 +46,7 @@ struct Stage1RouteLayout {
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
-template <class Scheduler, uint32_t NumThreads>
+template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false>
 __device__ __forceinline__ void prepare_stage1_metadata(
     const typename Scheduler::Arguments& sched, layout::MegaMoESignals* signals,
     const typename Stage1RouteLayout<Scheduler>::Buffers& buffers,
@@ -189,6 +189,13 @@ __device__ __forceinline__ void prepare_stage1_metadata(
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
     if constexpr (ReshapeSfa)
         if (threadIdx.x == 0) copy_grouped_layout[1] = 0;
+    // Fused FP4 can start the queue and rank-prefix reads while the
+    // sources finish sending token slots and scales.
+    if constexpr (PublishLayout) {
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) __stbl(signals->preprocess_ready, generation);
+    }
     // Route slots and scales are ready only after all sources signal dispatch_arrivals.
     comm::rank_barrier<NumRanks>(arrival_slots, generation);
     __threadfence();

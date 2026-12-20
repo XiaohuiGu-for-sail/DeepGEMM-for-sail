@@ -5,6 +5,7 @@
 #include <utility>
 #include <hggc_runtime.h>
 #include <deep_gemm/layout/ppu0010_dispatch_layout.cuh>
+#include <deep_gemm/comm/barrier.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
 
 namespace deep_gemm::mega_moe_common {
@@ -50,6 +51,11 @@ __device__ __forceinline__ void build_copy_row_map(
     if (threadIdx.x < NumRanks) {
         metadata.rank_prefix[threadIdx.x] = __ldg(
             sched.expert_rank_prefix + expert_local * NumRanks + threadIdx.x);
+    }
+    if constexpr (!DG_MEGAMOE_SPLIT_SYNC && std::is_same_v<typename SchedulerArguments::ScaleType, uint16_t>) {
+        // Fused FP4 publishes the prefixes before the token slots.
+        const auto* signals = sched.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>();
+        if (threadIdx.x == blockDim.x - 1) comm::wait_expert_metadata(signals->preprocess_ready, generation);
     }
     __syncthreads();
     uint32_t total = metadata.rank_prefix[NumRanks - 1];
