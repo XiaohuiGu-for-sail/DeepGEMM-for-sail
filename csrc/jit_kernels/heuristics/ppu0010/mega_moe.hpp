@@ -404,9 +404,10 @@ static MegaMoEL1Config get_l1_config(
 
     // The wider tile fits three CTAs per CU at 168 registers per thread on PPU0015.
     auto wider = gemm;
-    const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-        3, 96, 256, 48, 64, 64, n, false, false));
-    wider.tile = {num_sms, 96, 256, 64, 48, 64, 3, smem};
+    // The four-stage 32-row tail needs more storage than the three-stage 96-row tile.
+    const int tail_smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        4, 32, 256, 16, 64, 64, n, false, false));
+    wider.tile = {num_sms, 96, 256, 64, 48, 64, 3, tail_smem};
     const auto plan = select_l1_copy_config(wider, n, k, num_experts_per_rank, expected_m, pool_rows);
     if (plan.workers != 4)
         return base;
