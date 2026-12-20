@@ -38,6 +38,7 @@ struct MegaMoEMxfp4Kernel {
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
     static_assert(CopyWorkers > 0 && CopyWorkers <= 32 && CopyBlocks % CopyWorkers == 0);
+    static constexpr int kCopyTeams = CopyBlocks / CopyWorkers;
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
                   BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
                   "unsupported scatter warp pipeline geometry");
@@ -173,6 +174,14 @@ struct MegaMoEMxfp4Kernel {
                             active += 1 + (gridDim.x > CopyBlocks + 1 &&
                                 (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
                         }
+                    } else if constexpr (BN < 2 * BM && CopyWorkers == 4 && kCopyTeams >= Groups) {
+                        // If the last wave needs returning producers, keep just enough
+                        // teams to feed the first wave while those teams are copying.
+                        constexpr uint32_t columns = Scheduler::kNumNBlocks;
+                        const uint32_t tasks = blocks * columns;
+                        if (scheduler_params.num_source_tokens * TopK > Groups * BM &&
+                            tasks > gridDim.x && tasks % gridDim.x > gridDim.x - CopyBlocks)
+                            active = min(active, math::ceil_div(gridDim.x, columns + CopyWorkers) * CopyWorkers);
                     }
                     if (blockIdx.x < active) {
                         mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K,
