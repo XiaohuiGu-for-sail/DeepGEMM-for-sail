@@ -32,8 +32,7 @@ static constexpr bool is_supported_megamoe_rank_count(uint32_t num_ranks) {
         (num_ranks & (num_ranks - 1)) == 0;
 }
 
-// Map packed-scale producer partitions to GEMM K tiles.
-// SFA readiness uses this mapping independently of FP4 copy stripes.
+// Split packed scales among reshape producers independently of FP4 copy stripes.
 struct FusedSfaPartitionLayout {
     static constexpr uint32_t kNumPartitions = 3;
     // One int4 load/store in the reshaper carries eight uint16_t scale blocks.
@@ -59,23 +58,6 @@ struct FusedSfaPartitionLayout {
         const uint32_t vectors = scale_blocks / kScaleBlocksPerVector;
         return (vectors * partition + kNumPartitions - 1) /
             kNumPartitions;
-    }
-
-    __host__ __device__
-    static constexpr uint32_t partition_begin_scale_block(
-            uint32_t scale_blocks, uint32_t partition) {
-        return partition_begin_vector(scale_blocks, partition) *
-            kScaleBlocksPerVector;
-    }
-
-    __host__ __device__
-    static constexpr uint32_t first_k_tile(
-            uint32_t scale_blocks, uint32_t block_k,
-            uint32_t partition) {
-        // Use floor, not ceil: when a K tile straddles a producer boundary it
-        // must wait for both partitions before issuing the SFA load.
-        return partition_begin_scale_block(scale_blocks, partition) /
-            (block_k / 32);
     }
 };
 
