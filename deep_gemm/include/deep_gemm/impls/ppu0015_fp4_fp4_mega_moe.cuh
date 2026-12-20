@@ -59,10 +59,6 @@ struct MegaMoEMxfp4Kernel {
     using PanelScale = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
 
-    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
-    static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
-    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
-
     template <int Rows>
     struct LinearScale {
         using Load = PPU0015_AIU_LOAD<Int<Rows * kScaleCols * 16>, uint16_t, true, kScaleCols, Rows, false>;
@@ -71,9 +67,26 @@ struct MegaMoEMxfp4Kernel {
             Copy_Atom<Load, uint16_t>{}, Layout<Shape<_1, _1>, cute::Stride<_1, _1>>{}, SmemLayoutAtom{}));
     };
 
+    // With 48-row warps, budget one padded SFA panel per warp row for dispatch.
+    // The MMA reads SFA in one linear load, including on split tiles.
+    template <int Rows>
+    struct WarpPanels : LinearScale<WM> {
+        static constexpr int InstNum = Rows / WM;
+    };
+    template <int Rows>
+    using PanelSFA = std::conditional_t<kIsLinear1 && WM == 48 && Rows >= WM, WarpPanels<Rows>, PanelScale<Rows>>;
+
+    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
+    template <int Rows>
+    static constexpr bool kUseLinearScales = kIsLinear1 &&
+        cute::max(PanelSFA<Rows>::InstNum, PanelScale<BN>::InstNum) > kScaleCols;
+
     using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
                          Layout<Shape<WarpOnM, WarpOnN, _1>>>;
-    template <class OperandSFA, class OperandSFB>
+    template <int Rows,
+              class OperandSFA = std::conditional_t<kUseLinearScales<Rows> || (kIsLinear1 && WM == 48),
+                                                    LinearScale<Rows>, PanelScale<Rows>>,
+              class OperandSFB = std::conditional_t<kUseLinearScales<Rows>, LinearScale<BN>, PanelScale<BN>>>
     using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -90,9 +103,7 @@ struct MegaMoEMxfp4Kernel {
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         WarpPipeline, CopyWorkers>;
 
-    template <int Rows>
-    using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
-    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+    using Mainloop = MainloopFor<BM>;
 
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
@@ -124,7 +135,7 @@ struct MegaMoEMxfp4Kernel {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
             // Fused dispatch still uses the host's padded shared memory budget.
-            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
+            typename MainloopFor<BM, PanelSFA<BM>, PanelScale<BN>>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -299,7 +310,9 @@ struct MegaMoEMxfp4Kernel {
     };
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
-    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256,
+    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
+                  (kIsLinear1 && (BM == 96 || BM == 144) && WM == 48 && BN == 256 &&
+                   WN == 64 && N % BN == 0 && BK == 64),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&
