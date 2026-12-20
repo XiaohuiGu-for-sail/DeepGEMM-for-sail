@@ -274,13 +274,16 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
         ? aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)
         : stripe_ktpf(k, tile.block_k, min_k_tiles);
 
-    // Keep independent producers if expanding each to a team would fill the grid.
-    // At two or more CTAs per CU, this cap leaves over half the slots for SFA and GEMM.
-    constexpr int workers = 4;
-    const int teams = std::min(groups, (tile.num_sms - 1) / workers);
+    // With a single resident CTA per CU, each producer displaces an entire compute CU.
+    // Use pairs and stop once the first M blocks can feed every remaining compute CTA.
+    const bool single_resident = gemm.slots == tile.num_sms;
+    const int workers = single_resident ? 2 : 4;
+    int teams = std::min(groups, (tile.num_sms - 1) / workers);
+    if (single_resident)
+        teams = std::min(teams, ceil_div(gemm.slots, ceil_div(n, tile.block_n) + workers));
     // The pool reserves one flag per 16 rows. Even a partial block needs one per worker.
     const int flags_needed = workers * ceil_div(pool_rows, tile.block_m);
-    if (teams > 0 && gemm.slots >= 2 * tile.num_sms && workers * blocks < gemm.slots &&
+    if (teams > 0 && workers * blocks < gemm.slots &&
         flags_needed <= pool_rows / 16)
         return {teams * workers, stripe, workers};
     return {blocks, stripe};
