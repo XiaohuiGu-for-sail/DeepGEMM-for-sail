@@ -726,16 +726,22 @@ struct CollectiveMmaScaleFp4
       sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
     }
 
-    auto process_kblock_iterations = [&](auto k_block) {
+    // Only MegaMoE L1 supplies a static K extent through its SFA partitions.
+    // Leave the first tile in the existing prologue and peel the last one.
+    constexpr bool peel_last = SfaTotalKTiles > 1 && (BlockM == 128 || BlockM == 256);
+    if constexpr (peel_last) k_tile_count = SfaTotalKTiles - DispatchPolicy::Stages;
+    auto process_kblock_iterations = [&](auto k_block, auto last) {
       if constexpr (k_block == K_BLOCK_MAX - 1)
       {
-        // Slice the smem_pipe_read smem
-        tCsA_p = tCsA(_,_,_,smem_pipe_read);
-        tCsB_p = tCsB(_,_,_,smem_pipe_read);
-        copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
-        copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
-        sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
-        sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
+        if constexpr (!decltype(last)::value) {
+          // Prefetch the next tile only if another MMA will consume it.
+          tCsA_p = tCsA(_,_,_,smem_pipe_read);
+          tCsB_p = tCsB(_,_,_,smem_pipe_read);
+          copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
+          copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
+          sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
+          sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
+        }
       } else {
         auto k_block_next = k_block + Int<1>{};  // static
         copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
@@ -778,6 +784,8 @@ struct CollectiveMmaScaleFp4
         cp_async_wait<DispatchPolicy::Stages-2>();
         sync_compute_group();
 
+        // All SMEM reads are complete. The final fragment still runs from registers.
+        if constexpr (decltype(last)::value) return;
         if (k_tile_count > 0){
           wait_stripe();
           copy_to_tsm(smem_pipe_write, *k_tile_iter, warp_idx);
@@ -795,24 +803,30 @@ struct CollectiveMmaScaleFp4
     if constexpr (kDynamicTileId != deep_gemm::FP4DynamicTileId::LargeEM) {
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block)
       {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, Int<0>{});
       });
       --k_tile_count;
     }
+    constexpr int stop = (peel_last ? 1 : 0) - DispatchPolicy::Stages;
     CUTLASS_PRAGMA_NO_UNROLL
-    for ( ; k_tile_count > -(DispatchPolicy::Stages); --k_tile_count)
+    for (; k_tile_count > stop; --k_tile_count)
     {
       // Pipeline the outer products with a static for loop.
       // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block)
       {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, Int<0>{});
       });
     }
 
-    // TODO: original cutlass3 miss this sync
-    cp_async_wait<0>();
-    sync_compute_group();
+    if constexpr (peel_last) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto kb) {
+        process_kblock_iterations(kb, Int<1>{});
+      });
+    } else {
+      cp_async_wait<0>();
+      sync_compute_group();
+    }
   }
 };
 /////////////////////////////////////////////////////////////////////////////////////////////////
