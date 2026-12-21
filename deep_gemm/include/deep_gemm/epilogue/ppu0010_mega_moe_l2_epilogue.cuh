@@ -18,6 +18,15 @@
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
+// Permute whole 256-column BF16 panels within a token/slot. All ranks
+// must use the same mask, including mixed BN128 and BN256 writers.
+template <int Hidden>
+inline constexpr unsigned kTokenPanelMask = Hidden % 1024 == 0 ? 3u : Hidden % 512 == 0 ? 1u : 0u;
+
+CUTLASS_HOST_DEVICE constexpr uint32_t scatter_column(uint32_t token, uint32_t column, unsigned mask) {
+    return column ^ ((token & mask) * 256u);
+}
+
 // The selected epilogue is the single source of scatter mode and rank count.
 template <class Epilogue, class = void>
 struct MegaMoEScatterTraits {
@@ -43,7 +52,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0, unsigned kPanelMask = 0>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -311,7 +320,7 @@ private:
         static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
-        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
+        auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -340,7 +349,8 @@ private:
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
-                        local_tile_base, destination_rank);
+                        local_base, destination_rank);
+                    destination += scatter_column(token_info.token_idx, n_base, kPanelMask);
                     if constexpr (kWideScatterOffset) {
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
@@ -439,7 +449,7 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits, unsigned kPanelMask>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
@@ -450,6 +460,7 @@ __device__ __forceinline__ void moe_reduce_token(
     constexpr int kColumns = kHidden / kColumnSplits;
     for (int column = column_part * kColumns + reduce_thread * kVector;
          column < (column_part + 1) * kColumns; column += kStride) {
+        const auto source_column = epilogue::scatter_column(token, column, kPanelMask);
         int4 inputs[kTopK];
         // The fused GEMM grid has fewer resident warps. Overlap TopK
         // reads before consuming them, preserving the original sum order.
@@ -459,7 +470,7 @@ __device__ __forceinline__ void moe_reduce_token(
                 if (slots[index] < 0) continue;
             }
             inputs[index] = moe_reduce_load<kPaired128>(
-                input + slots[index] * kHidden + column, wide_slots[index]);
+                input + slots[index] * kHidden + source_column, wide_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
         #pragma unroll
@@ -500,7 +511,7 @@ __device__ __forceinline__ void moe_reduce_token(
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
 template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits, unsigned kPanelMask>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
@@ -535,7 +546,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
         return;
     }
@@ -556,17 +567,17 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, unsigned kPanelMask = 0>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
@@ -585,7 +596,7 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kPanelMask>(
                 input, ids, weights, output, token_capacity, local_experts,
                 work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
         }
