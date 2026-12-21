@@ -99,6 +99,7 @@ struct MegaMoEMxfp4Kernel {
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
     struct Kernel {
+        static constexpr bool kWaitByRank = Ranks <= 32 && !HasReplicas;
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -316,10 +317,20 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
     Kernel op;
     op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
     if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+        if constexpr (Kernel::kWaitByRank) {
+            moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
+                                kColumnSplits, kReduceGroupThreads, epilogue::kTokenPanelMask<Hidden>, true>(
+                scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
+                static_cast<__ppu_bfloat16*>(reduce.output), epilogue.token_capacity, Groups, reduce.tokens,
+                0, signals->scatter_arrivals, generation);
+        }
+        // Drain even unused ranks before the next forward reuses the workspace.
         comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
                                         reinterpret_cast<uint32_t*>(smem));
-        mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-            scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+        if constexpr (!Kernel::kWaitByRank) {
+            mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
+                scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+        }
     }
 }
 

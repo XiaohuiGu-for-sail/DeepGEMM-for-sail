@@ -577,10 +577,12 @@ __device__ __forceinline__ void moe_reduce_impl(
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0, unsigned kPanelMask = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, unsigned kPanelMask = 0,
+          bool kWaitByRank = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
+        const volatile uint32_t* arrivals = nullptr, uint32_t generation = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -593,6 +595,68 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     }
     if (kColumnSplits != 1 && reduce_thread * 8 >= kHidden / kColumnSplits)
         return;
+    if constexpr (kWaitByRank) {
+        // Each lane tracks one candidate. The entire warp reduces a ready
+        // candidate together, preserving the original per-column TopK order.
+        static_assert(kRanks > 0 && kRanks <= 32);
+        constexpr unsigned full = UINT32_MAX >> (32 - kRanks);
+        const unsigned lane = threadIdx.x % 32;
+        const int stride = gridDim.x * kTokenGroups;
+        unsigned ready = 0, wide = 0;
+        for (int base = blockIdx.x * kTokenGroups + token_group;
+             base < tokens * kColumnSplits; base += 32 * stride) {
+            const int candidate = (base + lane * stride) / kColumnSplits;
+            unsigned pending = __ballot_sync(0xffffffffu, candidate < tokens);
+            unsigned need = 0;
+            bool valid = true;
+            if (candidate < tokens) {
+                #pragma unroll
+                for (int slot = 0; slot < kTopK; ++slot) {
+                    const int id = int(__ldg(ids + candidate * kTopK + slot));
+                    if (id >= 0) need |= 1u << (id / local_experts);
+                    else valid = false;
+                }
+            }
+            const unsigned all_valid = __ballot_sync(0xffffffffu, valid);
+            unsigned available = 0;
+            while (pending) {
+                while (!available) {
+                    if (ready != full) {
+                        const uint32_t v = lane < kRanks ? tix::ld_ready_flag_uncached(arrivals + lane) : 0;
+                        ready = __ballot_sync(0xffffffffu, lane < kRanks && (v >> 1) == generation);
+                        wide = __ballot_sync(0xffffffffu, lane < kRanks && (v & 1));
+                    }
+                    available = pending & __ballot_sync(0xffffffffu, !(need & ~ready));
+                }
+                const int work = base + (__ffs(available) - 1) * stride;
+                const int token = work / kColumnSplits;
+                const int part = work % kColumnSplits;
+                const unsigned selected = available & -available;
+                pending ^= selected;
+                available ^= selected;
+                if ((wide & ready) != ready) {
+                    moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, ids, weights, output, token_capacity, local_experts, token, part, wide & ready, reduce_thread);
+                } else if (all_valid & selected) {
+                    int64_t slots[kTopK];
+                    float coeffs[kTopK];
+                    bool flags[kTopK];
+                    #pragma unroll
+                    for (int i = 0; i < kTopK; ++i) {
+                        slots[i] = i * int64_t(token_capacity) + token;
+                        flags[i] = true;
+                        coeffs[i] = __ldg(weights + token * kTopK + i);
+                    }
+                    moe_reduce_token<false, kOutputAligned, kTopK, kHidden, false, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, output, slots, coeffs, flags, token, part, reduce_thread);
+                } else {
+                    moe_reduce_impl<kOutputAligned, kTopK, kHidden, false, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, ids, weights, output, token_capacity, local_experts, token, part, wide & ready, reduce_thread);
+                }
+            }
+        }
+        return;
+    }
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
