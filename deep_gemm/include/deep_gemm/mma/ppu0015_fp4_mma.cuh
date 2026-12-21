@@ -405,10 +405,16 @@ struct CollectiveMmaScaleFp4
     }
   }
 
+  // Partial prologue keeps a prefix of slots live across the epilogue.
+  // The caller reserves those slots and provides the next tile's descriptors.
+  struct PipelineState {
+    int preloaded_stages = 0;
+  };
+
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <int PrefetchOnly = 0, class ProblemShape, class BlockCoord, class Fragment>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, PipelineState pipeline = {}) {
     CollectiveMmaScaleFp4 mma(params, problem);
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
@@ -417,11 +423,16 @@ struct CollectiveMmaScaleFp4
         static_cast<uint32_t>(get<0>(problem)) - size<0>(a) * get<0>(coord),
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
+    if constexpr (PrefetchOnly > 0) {
+      mma.template operator()<BlockM, PrefetchOnly>(accumulators, inputs, accumulators,
+          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem);
+      return residue;
+    }
     clear(accumulators);
     auto run_math = [&](auto mma_rows) {
       constexpr int Rows = decltype(mma_rows)::value;
       mma.template operator()<Rows>(accumulators, inputs, accumulators,
-          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem);
+          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, pipeline);
     };
     if constexpr (AdaptiveRows) {
       constexpr int NumGroups = decltype(size<1>(accumulators))::value;
@@ -434,7 +445,7 @@ struct CollectiveMmaScaleFp4
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <int Rows = BlockM,
+  template <int Rows = BlockM, int PrefetchOnly = 0,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -449,7 +460,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf)
+      char *smem_buf, PipelineState pipeline = {})
   {
     using namespace cute;
 
@@ -525,6 +536,16 @@ struct CollectiveMmaScaleFp4
       }
     };
 
+    if constexpr (PrefetchOnly > 0) {
+      static_assert(SfaScaleBlocks == 0 && PrefetchOnly < DispatchPolicy::Stages);
+      CUTLASS_PRAGMA_UNROLL
+      for (int slot = 0; slot < PrefetchOnly; ++slot) {
+        copy_to_tsm(slot, slot, warp_idx);
+        cp_async_fence();
+      }
+      return;
+    }
+
     // Before issuing the async load of K tile t, wait until the copy CTA has
     // published stripe floor(t / KTilesPerFlag) into the local buffer.
     int ks_loaded_k = 0;
@@ -595,10 +616,10 @@ struct CollectiveMmaScaleFp4
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        if (k_pipe >= pipeline.preloaded_stages) copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
-      cp_async_fence();
+      if (k_pipe >= pipeline.preloaded_stages) cp_async_fence();
       --k_tile_count;
     }
 

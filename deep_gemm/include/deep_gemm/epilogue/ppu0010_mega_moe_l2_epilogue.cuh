@@ -52,7 +52,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0, unsigned kPanelMask = 0>
+    int kScatterWaitKiB = 0, unsigned kPanelMask = 0, bool kStageOutput = false, int kSlabStrideBytes = 0>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -69,7 +69,7 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
+    using SharedElement = std::conditional_t<kWarpPipeline || kStageOutput, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
@@ -128,10 +128,13 @@ public:
         (void)k_coord;
         (void)l_coord;
 
-        SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
-        constexpr int kSmemStageElements = cute::cosize_v<SmemLayout>;
-        Tensor shared_accumulator = make_tensor(
-            make_smem_ptr(storage.accumulator.data()), SmemLayout{});
+        constexpr int kSlabBytes = cute::cosize_v<SmemLayout> * sizeof(SharedElement);
+        constexpr int stride = kSlabStrideBytes ? kSlabStrideBytes : kSlabBytes;
+        static_assert(stride >= kSlabBytes && stride % 16 == 0);
+        auto slab = [&](int stage) {
+            return make_tensor(make_smem_ptr(reinterpret_cast<SharedElement*>(smem + stage * stride)), SmemLayout{});
+        };
+        Tensor shared_accumulator = slab(0);
 
         auto tiled_r2s = make_tiled_copy_C(CopyAtomR2S{}, tiled_mma);
         auto thread_r2s = tiled_r2s.get_thread_slice(thread_idx);
@@ -161,10 +164,7 @@ public:
             for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
                 const int smem_stage =
                     (step_m * int(size<3>(divided_identity)) + step_n) & 1;
-                Tensor shared_accumulator_stage = make_tensor(
-                    make_smem_ptr(storage.accumulator.data() +
-                                  smem_stage * kSmemStageElements),
-                    SmemLayout{});
+                Tensor shared_accumulator_stage = slab(smem_stage);
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
                 const uint32_t n_base =
@@ -178,9 +178,20 @@ public:
                             step_m * size<1>(shared_r2s) + pipe_m;
                         const int mma_n =
                             step_n * size<2>(shared_r2s) + pipe_n;
-                        copy(tiled_r2s,
-                             register_accumulator(_, mma_m, mma_n),
-                             shared_r2s(_, pipe_m, pipe_n));
+                        if constexpr (kStageOutput) {
+                            auto fragment = register_accumulator(_, mma_m, mma_n);
+                            auto converted = make_tensor<ElementD>(shape(fragment));
+                            cutlass::NumericConverter<ElementD, ElementAccumulator,
+                                cutlass::FloatRoundStyle::round_to_nearest> convert;
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int i = 0; i < size(fragment); ++i)
+                                converted(i) = convert(fragment(i));
+                            copy(converted, shared_r2s(_, pipe_m, pipe_n));
+                        } else {
+                            copy(tiled_r2s,
+                                 register_accumulator(_, mma_m, mma_n),
+                                 shared_r2s(_, pipe_m, pipe_n));
+                        }
                     }
                 }
                 __syncthreads();
@@ -369,7 +380,7 @@ private:
                             __ppu_bfloat162 bf16[4];
                             int4 packed;
                         } value;
-                        if constexpr (kWarpPipeline) {
+                        if constexpr (kWarpPipeline || kStageOutput) {
                             value.packed = *reinterpret_cast<const int4*>(source);
                         } else {
                             const float4 low = reinterpret_cast<const float4*>(source)[0];
