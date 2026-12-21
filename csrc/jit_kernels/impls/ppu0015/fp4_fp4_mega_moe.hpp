@@ -104,13 +104,13 @@ public:
 
     static bool use_adaptive_rows(const Args& a) {
         const auto& info = a.launch_info;
-        if (a.split_sync || a.replica_weights.weights || info.block_n != 256 || info.block_k != 128 ||
-            info.warp_m != 64 || info.warp_n != 64 || info.num_stages != 3 || info.n % 256 != 0)
+        if (a.split_sync || a.replica_weights.weights || info.block_n != 256 ||
+            info.warp_m != 64 || info.warp_n != 64 || info.n % 256 != 0)
             return false;
-        if constexpr (kIsLinear1)
-            return !info.warp_pipeline && info.block_m == 256;
-        // make_linear2_args halves BM for the warp-specialized scatter pipeline.
-        return info.warp_pipeline && info.block_m == 128;
+        if (info.block_m == 256)
+            return !info.warp_pipeline && info.block_k == 128 && info.num_stages == 3;
+        return !kIsLinear1 && !info.warp_pipeline && info.block_m == 128 &&
+               info.block_k == 64 && info.num_stages == 4;
     }
 
     static std::string generate_impl(const Args& a) {
@@ -289,25 +289,16 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
-    if (warp_pipeline) {
-        config.block_m = 128;
-        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-            config.num_stages, config.block_m, config.block_n, config.warp_m,
-            config.warp_n, config.block_k, n, false, false)) + 3 * 32 * 256 * 2;
-    }
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
-                        .warp_pipeline = warp_pipeline},
-        .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
-            (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
+        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},

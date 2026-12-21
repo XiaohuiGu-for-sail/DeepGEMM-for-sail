@@ -20,11 +20,16 @@ namespace deep_gemm::epilogue {
 
 // Permute whole 256-column BF16 panels within a token/slot. All ranks
 // must use the same mask, including mixed BN128 and BN256 writers.
+inline constexpr unsigned kTokenPanelCols = 256;
+// XOR only within complete groups of four or two panels. An unpaired
+// panel requires identity mapping. Never select by rank-local tile or M.
 template <int Hidden>
-inline constexpr unsigned kTokenPanelMask = Hidden % 1024 == 0 ? 3u : Hidden % 512 == 0 ? 1u : 0u;
+inline constexpr unsigned kTokenPanelMask =
+    Hidden % (4 * kTokenPanelCols) == 0 ? 3u :
+    Hidden % (2 * kTokenPanelCols) == 0 ? 1u : 0u;
 
 CUTLASS_HOST_DEVICE constexpr uint32_t scatter_column(uint32_t token, uint32_t column, unsigned mask) {
-    return column ^ ((token & mask) * 256u);
+    return column ^ ((token & mask) * kTokenPanelCols);
 }
 
 // The selected epilogue is the single source of scatter mode and rank count.
@@ -329,6 +334,8 @@ private:
         constexpr int kRowsPerSubtile = kSmemM / kRowsPerIteration;
         static_assert(kNumThreads % 32 == 0 && kSmemM % kRowsPerIteration == 0);
         static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
+        static_assert(kPanelMask == 0 || kTokenPanelCols % kSmemN == 0,
+                      "scatter subtiles must not straddle XOR panels");
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
