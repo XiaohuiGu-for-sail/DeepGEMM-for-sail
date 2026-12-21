@@ -138,24 +138,9 @@ struct CollectiveMmaScaleFp4
                     deep_gemm::FusedSfaPartitionLayout::
                         kScaleBlocksPerVector == 0,
                 "fused SFA readiness requires whole packed scale vectors");
-  static constexpr int SfaPartition0KTile = 0;
-  static constexpr int SfaPartition1KTile =
-      SfaScaleBlocks == 0 ? 0 : static_cast<int>(
-          deep_gemm::FusedSfaPartitionLayout::first_k_tile(
-              SfaScaleBlocks, size<2>(TileShape{}), 1));
-  static constexpr int SfaPartition2KTile =
-      SfaScaleBlocks == 0 ? 0 : static_cast<int>(
-          deep_gemm::FusedSfaPartitionLayout::first_k_tile(
-              SfaScaleBlocks, size<2>(TileShape{}), 2));
   static constexpr int SfaTotalKTiles =
       SfaScaleBlocks == 0 ? 0 :
           (SfaScaleBlocks + BlockKSF - 1) / BlockKSF;
-  // An empty trailing partition starts just past the last K tile.
-  static_assert(SfaScaleBlocks == 0 ||
-                (SfaPartition0KTile <= SfaPartition1KTile &&
-                 SfaPartition1KTile <= SfaPartition2KTile &&
-                 SfaPartition2KTile <= SfaTotalKTiles),
-                 "fused SFA ready flags require ordered in-range K partitions");
   using SmemLayoutSFA_ = decltype(tile_to_shape(
       SmemLayoutAtomSFA{},
       make_shape(shape<0>(TileShape{}), Int<BlockKSF>{}, Int<DispatchPolicy::Stages>{})));
@@ -546,13 +531,26 @@ struct CollectiveMmaScaleFp4
       return;
     }
 
+    // One lane per nonempty SFA partition. Join before the first scale load.
+    if constexpr (SfaScaleBlocks > 0) {
+      using Layout = deep_gemm::FusedSfaPartitionLayout;
+      static_assert(Layout::kNumPartitions <= 32, "one SFA partition per lane");
+      constexpr auto partitions = cute::min(
+          Layout::kNumPartitions, SfaScaleBlocks / Layout::kScaleBlocksPerVector);
+      if (warp_idx == AIU_SFA_WARP && params_.sfa_ready_flags != nullptr) {
+        if (lane_idx < partitions) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(
+                     params_.sfa_ready_flags + lane_idx) != params_.generation) { }
+        }
+        __syncwarp();
+      }
+    }
+
     // Before issuing the async load of K tile t, wait until the copy CTA has
     // published stripe floor(t / KTilesPerFlag) into the local buffer.
     int ks_loaded_k = 0;
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
-    int sfa_next_bnd = SfaPartition0KTile;
-    uint32_t sfa_cur_partition = 0;
     auto wait_stripe = [&]() {
       if constexpr (SfaScaleBlocks > 0) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
@@ -569,37 +567,6 @@ struct CollectiveMmaScaleFp4
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
-        }
-        // The independent SFA producer warp waits at the first K tile that can
-        // touch each reshape partition.  These boundaries come from the shared
-        // producer/consumer layout contract and BLOCK_K; K_TILES_PER_FLAG only
-        // describes the separate FP4-copy stream and must not affect them.
-        if (warp_idx == AIU_SFA_WARP &&
-            params_.sfa_ready_flags != nullptr &&
-            sfa_cur_partition <
-                deep_gemm::FusedSfaPartitionLayout::kNumPartitions &&
-            ks_loaded_k >= sfa_next_bnd) {
-          // A future large BLOCK_K may make adjacent producer partitions
-          // begin in the same K tile.  Once the hot-path comparison fires,
-          // drain every flag required by this tile before issuing its load.
-          do {
-            if (lane_idx == 0) {
-              while (deep_gemm::tix::ld_ready_flag_uncached(
-                         params_.sfa_ready_flags + sfa_cur_partition) !=
-                     params_.generation) { }
-            }
-            __syncwarp();
-            ++sfa_cur_partition;
-            if (sfa_cur_partition == 1) {
-              sfa_next_bnd = SfaPartition1KTile;
-            } else if (sfa_cur_partition == 2) {
-              sfa_next_bnd = SfaPartition2KTile;
-            } else {
-              sfa_next_bnd = SfaTotalKTiles;
-            }
-          } while (sfa_cur_partition <
-                       deep_gemm::FusedSfaPartitionLayout::kNumPartitions &&
-                   ks_loaded_k >= sfa_next_bnd);
         }
       }
     };
