@@ -105,9 +105,9 @@ struct MegaMoEMxfp4Kernel {
     static constexpr int kSlabB = offsetof(MainStorage, smem_b) + kPrefetchStages * kBBytes;
     static_assert(!kPrefetchStages || (kSlabA + kSlabBytes <= offsetof(MainStorage, smem_b) &&
                                       kSlabB + kSlabBytes <= offsetof(MainStorage, smem_sfa)));
-    // Keeping all row descriptors live across a deeper pipeline increases register pressure.
-    static constexpr bool kEarlyRoute = kStageOutput && Stages == 3 &&
-        BM <= CUTE_STATIC_V(size(Mma{}));
+    // The same warp must load the route and later scatter its row.
+    static constexpr bool kEarlyRoute = !kIsLinear1 && !WarpPipeline && !HasReplicas &&
+        !DG_MEGAMOE_SPLIT_SYNC && BM <= CUTE_STATIC_V(size(Mma{}));
     using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
     // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
     using ScatterLayout = std::conditional_t<kStageOutput && BM == 256,
