@@ -105,11 +105,16 @@ struct MegaMoEMxfp4Kernel {
     static constexpr int kSlabB = offsetof(MainStorage, smem_b) + kPrefetchStages * kBBytes;
     static_assert(!kPrefetchStages || (kSlabA + kSlabBytes <= offsetof(MainStorage, smem_b) &&
                                       kSlabB + kSlabBytes <= offsetof(MainStorage, smem_sfa)));
+    // Keeping all row descriptors live across a deeper pipeline increases register pressure.
+    static constexpr bool kEarlyRoute = kStageOutput && Stages == 3 &&
+        BM <= CUTE_STATIC_V(size(Mma{}));
+    using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
-        StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
+        StrideCD, StrideCD, ScatterTile,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>, kStageOutput, kPrefetchStages ? kSlabB - kSlabA : 0>;
+        Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>, kStageOutput,
+        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -260,6 +265,14 @@ struct MegaMoEMxfp4Kernel {
                         tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
                     }
 
+                    layout::TokenSrcMetadata route{};
+                    if constexpr (kEarlyRoute) {
+                        // Each warp scatters rows warp_id, warp_id + num_warps, ...
+                        const unsigned row = tid / 32 + (tid % 32) * (MaxThreadsPerBlock / 32);
+                        const unsigned mr = m_block * BM + row;
+                        if (row < BM && mr < m)
+                            route = epilogue_params.src_info[scheduler.curr_offset_m() + mr];
+                    }
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, pipeline);
@@ -291,7 +304,7 @@ struct MegaMoEMxfp4Kernel {
                             }
                         }
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
-                            expert, offset, *scatter_buffer);
+                            expert, offset, *scatter_buffer, route);
                     }
                 }
 

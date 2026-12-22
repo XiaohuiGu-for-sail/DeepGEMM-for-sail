@@ -57,7 +57,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0, unsigned kPanelMask = 0, bool kStageOutput = false, int kSlabStrideBytes = 0>
+    int kScatterWaitKiB = 0, unsigned kPanelMask = 0, bool kStageOutput = false, int kSlabStrideBytes = 0,
+    bool kEarlyRoute = false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -124,7 +125,7 @@ public:
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, ResidueMNK, int thread_idx, char* smem,
             uint32_t expert, uint32_t offset_m,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, layout::TokenSrcMetadata route = {}) {
         static_assert(!kWarpPipeline, "use produce/consume for warp pipeline");
         using namespace cute;
 
@@ -203,7 +204,7 @@ public:
 
                 scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
                     thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
-                    valid_rows, n_base, scatter_buffer);
+                    valid_rows, n_base, scatter_buffer, route, step_m * kSmemM / (kNumThreads / 32));
 
             }
         }
@@ -325,7 +326,8 @@ private:
     CUTLASS_DEVICE void scatter_subtile(SharedTensor shared_accumulator_stage,
             int N, int thread_idx, uint32_t global_row, uint32_t subtile_m_begin,
             uint32_t valid_rows, uint32_t n_base,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer,
+            layout::TokenSrcMetadata route = {}, int first_lane = 0) {
         using namespace cute;
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
@@ -346,9 +348,13 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
-            if (subtile_m_begin + row < valid_rows) {
-                metadata[i] = params_.src_info[
-                    global_row + row];
+            if constexpr (kEarlyRoute) {
+                const int lane = first_lane + i;
+                metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.rank_idx, lane);
+                metadata[i].token_idx = __shfl_sync(0xffffffffu, route.token_idx, lane);
+                metadata[i].topk_idx = __shfl_sync(0xffffffffu, route.topk_idx, lane);
+            } else if (subtile_m_begin + row < valid_rows) {
+                metadata[i] = params_.src_info[global_row + row];
             }
         }
 
