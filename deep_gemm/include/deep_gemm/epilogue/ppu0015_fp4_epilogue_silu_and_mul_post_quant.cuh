@@ -213,7 +213,7 @@ public:
 #if DG_MEGAMOE_L1_REGISTER_QUANT
     // Requires contiguous 64-column N ownership in the L1 MMA and SFB loads.
     // One quartet of lanes now covers one complete 32-value MXFP4 group.
-    static_assert(!IsNBoundary && (BlockN == 64 || BlockN == 256) && kOutElemsPerByte == 4);
+    static_assert(!IsNBoundary && StaticN % 128 == 0 && kOutElemsPerByte == 4);
     static_assert(16 * WARP_ON_M * WARP_ITER_M_NUM == BlockM && 64 * WARP_ON_N == BlockN && WARP_ITER_N_NUM == 4);
     static_assert(decltype(size<1>(shape<0>(accumulators)))::value == 2 &&
                   decltype(size<2>(shape<0>(accumulators)))::value == 2);
@@ -227,11 +227,11 @@ public:
     const uint32_t sel2 = 0x5140u - (c & 2) * 0x0d0du;
     const int lane_row = 16 * warp_m_idx + lane_idx / 4;
     auto* out = gD_ptr + lane_row * row_bytes + warp_n_idx * 16;
-    // BN64 tiles share a scale word with their neighbor along N.
+    // Index the scale pair by the global 32-value group, even across CTA boundaries.
+    const int group = n_coord * WARP_ON_N + warp_n_idx;
     auto* sf = params.ptr_SFD + m_coord * BlockM +
-               (IsBlockN64 ? n_coord / 2 : n_coord * 2 + warp_n_idx / 2) * int64_t(params.shape_m);
-    auto* scale = reinterpret_cast<uint8_t*>(sf + lane_row) +
-                  (IsBlockN64 ? (n_coord & 1) : (warp_n_idx & 1));
+               (group / 2) * int64_t(params.shape_m);
+    auto* scale = reinterpret_cast<uint8_t*>(sf + lane_row) + (group & 1);
     cute::for_each(make_int_sequence<WARP_ITER_M_NUM>{}, [&](auto im) {
       cute::for_each(make_int_sequence<2>{}, [&](auto mm) {
         const int first_row = 16 * WARP_ON_M * im + 16 * warp_m_idx + 8 * mm;

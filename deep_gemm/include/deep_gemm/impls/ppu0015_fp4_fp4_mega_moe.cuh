@@ -60,9 +60,9 @@ struct MegaMoEMxfp4Kernel {
     using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
 #if DG_MEGAMOE_L1_REGISTER_QUANT
     // Each warp owns 64 consecutive gate/up columns (32 activated values).
-    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
+    using ContiguousN = Layout<Shape<_16, WarpOnN, _4>, Stride<_1, _64, _16>>;
     // A single warp along N already owns contiguous columns.
-    using Mma = std::conditional_t<BN == 64, TiledMMA<Atom, WarpLayout>,
+    using Mma = std::conditional_t<WarpOnN::value == 1, TiledMMA<Atom, WarpLayout>,
         TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>>;
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;

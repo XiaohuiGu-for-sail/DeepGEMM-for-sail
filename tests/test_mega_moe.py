@@ -1096,6 +1096,18 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@pytest.mark.parametrize("case", [
+    MegaMoECase("bn128", 2048, 512, 8, 6, 256, tokens=(97,), worlds=(8,)),
+    MegaMoECase("bn512", 7168, 3072, 384, 6, 1024, tokens=(128,), worlds=(8,)),
+    MegaMoECase("partial_n", 5120, 2368, 384, 6, 256, tokens=(128,), worlds=(8,)),
+], ids=lambda case: case.name)
+def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
+    # Check scale indexing across multiple N tiles and the partial-tile fallback.
+    case.require_world()
+    _run_mega_moe(replace(case, routing="random", clamp=10.0), mega_moe_group,
+                  reference_tokens=0, verbose=False)
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")

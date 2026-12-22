@@ -83,23 +83,15 @@ public:
         if (a.split_sync || a.replica_weights.weights)
             return false;
 
-        // No partial N tiles. Two BN64 tiles share one 16-bit scale word.
-        if (info.n % 128 != 0 || info.n % info.block_n != 0)
+        // One warp owns 64 gate/up columns. Two MXFP4 groups share a scale word.
+        if (info.n % 128 != 0 || info.block_n % 64 != 0 || info.n % info.block_n != 0)
             return false;
-        // A complete MXFP4 group requires 64 gate/up columns per warp.
-        // For BN64, split the two warps along M instead of N. CTA size is unchanged.
-        if (info.block_m == 32 && info.block_n == 64 && info.block_k == 128 &&
-            info.warp_m == 32 && info.warp_n == 32 && info.num_stages == 2) {
-            info.warp_m = 16;
+        // For a single group, move the two N warps to M without changing the CTA size.
+        if (info.block_n == 64 && info.warp_n == 32 && info.warp_m % 32 == 0) {
+            info.warp_m /= 2;
             info.warp_n = 64;
-            return true;
         }
-        if (info.block_n != 256 || info.warp_n != 64 || info.num_stages != 3)
-            return false;
-        if (info.block_k == 64)
-            return ((info.block_m == 32 || info.block_m == 64) && info.warp_m == 32) ||
-                   (info.block_m == 128 && info.warp_m == 64);
-        return info.block_m == 256 && info.block_k == 128 && info.warp_m == 64;
+        return info.warp_n == 64 && info.warp_m % 16 == 0 && info.block_m % info.warp_m == 0;
     }
 
     static bool use_adaptive_rows(const Args& a) {
