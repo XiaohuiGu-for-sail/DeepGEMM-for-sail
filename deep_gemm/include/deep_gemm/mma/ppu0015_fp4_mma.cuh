@@ -70,7 +70,8 @@ template <
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
-  bool AdaptiveRows = false>
+  bool AdaptiveRows = false,
+  bool SplitOperandLoads = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -198,10 +199,11 @@ struct CollectiveMmaScaleFp4
 
   // Fused dispatch waits for remotely produced A/SFA. Keep independent B/SFB
   // loads on their existing producer warps even for a 256x256 tile.
-  // Ordinary GEMMs retain their original single-producer 256x256 policy.
+  // A split operand pipeline also lets Stage2 issue next-tile loads from
+  // independent warps. Ordinary 256x256 GEMMs keep their single producer.
   static constexpr bool SplitAIU =
       (warp_on_m * warp_on_n) > 1 &&
-      (SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
+      (SplitOperandLoads || SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
        size<1>(TileShape{}) != 256);
   static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
   static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
