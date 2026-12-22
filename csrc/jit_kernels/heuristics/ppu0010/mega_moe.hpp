@@ -262,17 +262,7 @@ static MegaMoEL2Config get_l2_config(
     // The owner protocol lets each reader match its writer's layout.
     const int old_wn = config.warp_n;
     config.warp_n = std::max(config.warp_n, 32);
-    // Keep BM256 for smaller experts. At a full tile, favor two resident CTAs.
-    const bool large_tile = config.block_m == 256;
-    if (large_tile) {
-        const bool small_k = expected_m >= 256;
-        config.block_m = small_k ? 128 : 256;
-        config.block_n = 256;
-        config.block_k = small_k ? 64 : 128;
-        config.warp_m = config.warp_n = 64;
-        config.num_stages = small_k ? 4 : 3;
-    }
-    if (large_tile || config.warp_n != old_wn)
+    if (config.warp_n != old_wn)
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             config.num_stages, config.block_m, config.block_n, config.warp_m, config.warp_n,
             config.block_k, n, false, false));
