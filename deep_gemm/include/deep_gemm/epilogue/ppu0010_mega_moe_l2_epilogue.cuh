@@ -406,6 +406,8 @@ private:
                         const auto packed = *reinterpret_cast<const uint4*>(&value.packed);
                         if (destination_rank == scatter_buffer.rank_idx)
                             __ppu_global_stbl_bulk_b32x4(destination, packed);
+                        else if constexpr (kStageOutput)
+                            __ppu_remote_store_bulk_ncp_b32x4(destination, packed);
                         else
                             __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
                     } else {
