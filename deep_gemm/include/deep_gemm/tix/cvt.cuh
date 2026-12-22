@@ -24,6 +24,21 @@ uint32_t cvt_rte_bf16x2_f32_relu(float hi, float lo) {
 
 // Shared with the ordinary FP4 post-quantization epilogue. Low input occupies
 // the low nibble; saturation and round-to-nearest-even match the GEMM format.
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 150)
+extern "C" __device__ uint32_t __dg_ppu_pcnvt_f4x2_f32x2_rtte(
+    float lo, float hi, uint32_t prev, uint32_t mode) __asm__("llvm.ppu.pcnvt.f4x2.f32x2.rtte");
+
+__forceinline__ __device__
+uint32_t cvt_rte_fp4x8_f32_packed(float v0, float v1, float v2, float v3,
+                                  float v4, float v5, float v6, float v7) {
+    uint32_t r = __dg_ppu_pcnvt_f4x2_f32x2_rtte(v6, v7, 0u, 0u);
+    r = __dg_ppu_pcnvt_f4x2_f32x2_rtte(v4, v5, r, 0u);
+    r = __dg_ppu_pcnvt_f4x2_f32x2_rtte(v2, v3, r, 0u);
+    r = __dg_ppu_pcnvt_f4x2_f32x2_rtte(v0, v1, r, 0u);
+    return r;
+}
+#endif
+
 __forceinline__ __device__
 uint8_t cvt_rte_fp4x2_f32(float hi, float lo) {
     uint8_t packed;
