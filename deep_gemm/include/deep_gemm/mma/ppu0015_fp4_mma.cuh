@@ -42,6 +42,11 @@
 namespace cutlass::gemm::collective {
 using namespace cute;
 
+// Ordinary FP4 GEMMs use a single producer for 256x256 tiles.
+constexpr bool default_fp4_split_loads(int block_m, int block_n) {
+  return block_m != 256 || block_n != 256;
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 template <
   class DispatchPolicy_,
@@ -71,7 +76,7 @@ template <
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
   bool AdaptiveRows = false,
-  bool SplitOperandLoads = false>
+  bool SplitOperandLoads = default_fp4_split_loads(size<0>(TileShape_{}), size<1>(TileShape_{}))>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -197,16 +202,10 @@ struct CollectiveMmaScaleFp4
 
   static_assert(DispatchPolicy::Stages >= 2, "CpAsync mainloop must have at least 2 stages in the pipeline.");
 
-  // Fused dispatch waits for remotely produced A/SFA. Keep independent B/SFB
-  // loads on their existing producer warps even for a 256x256 tile.
-  // A split operand pipeline also lets Stage2 issue next-tile loads from
-  // independent warps. Ordinary 256x256 GEMMs keep their single producer.
-  static constexpr bool SplitAIU =
-      (warp_on_m * warp_on_n) > 1 &&
-      (SplitOperandLoads || SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
-       size<1>(TileShape{}) != 256);
-  static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
-  static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
+  static constexpr int kMmaWarps = warp_on_m * warp_on_n;
+  static constexpr bool SplitAIU = SplitOperandLoads && kMmaWarps > 1;
+  static constexpr int AIU_SFA_WARP = (SplitAIU && kMmaWarps > 2) ? 2 : 0;
+  static constexpr int AIU_SFB_WARP = (SplitAIU && kMmaWarps > 3) ? 3 : 0;
 
   struct SharedStorage
   {

@@ -67,9 +67,9 @@ struct MegaMoEMxfp4Kernel {
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;
 #endif
-    // Keep the operands on independent producers for the large routed L2 tile.
-    static constexpr bool kSplitLoads = !kIsLinear1 && !WarpPipeline && !HasReplicas &&
-        !DG_MEGAMOE_SPLIT_SYNC && BM == 256 && BN == 256 && BK == 128 && Stages == 3;
+    // Keep the default FP4 producer policy for specialized L2 paths.
+    static constexpr bool kSplitL2Loads = (WarpPipeline || HasReplicas || DG_MEGAMOE_SPLIT_SYNC)
+        ? cutlass::gemm::collective::default_fp4_split_loads(BM, BN) : true;
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -84,7 +84,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, AdaptiveRows, kSplitLoads>;
+        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
