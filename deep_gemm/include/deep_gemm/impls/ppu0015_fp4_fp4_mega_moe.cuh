@@ -109,8 +109,11 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kEarlyRoute = kStageOutput && Stages == 3 &&
         BM <= CUTE_STATIC_V(size(Mma{}));
     using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
+    // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
+    using ScatterLayout = std::conditional_t<kStageOutput && BM == 256,
+        decltype(composition(Swizzle<3, 4, 4>{}, ScatterTile{})), ScatterTile>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
-        StrideCD, StrideCD, ScatterTile,
+        StrideCD, StrideCD, ScatterLayout,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>, kStageOutput,
